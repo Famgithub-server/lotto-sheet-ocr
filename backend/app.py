@@ -326,7 +326,7 @@ def _execute_sheet_ocr(
             if engine.name == "ollama" and sliced_rows:
                 # 10x-15x faster: one compact zone-strip VLM call per column pair
                 strip_path = config.CROPS_DIR / f"sheet_{sheet_id}" / f"zone_{z['id']}_strip.jpg"
-                save_zone_strip(img_path, z, strip_path, max_width=480)
+                save_zone_strip(img_path, z, strip_path)
                 strip_rows = engine.recognize_zone_strip(
                     strip_path,
                     expected_rows=len(sliced_rows),
@@ -378,7 +378,7 @@ def _execute_sheet_ocr(
                     if cancel_check is not None and cancel_check():
                         raise _OCRCancelledError()
                     strip_path = config.CROPS_DIR / f"sheet_{sheet_id}" / f"zone_{z['id']}_strip.jpg"
-                    save_zone_strip(img_path, z, strip_path, max_width=480)
+                    save_zone_strip(img_path, z, strip_path)
                     strip_rows_hybrid = engine.ollama.recognize_zone_strip(
                         strip_path,
                         expected_rows=len(sliced_rows),

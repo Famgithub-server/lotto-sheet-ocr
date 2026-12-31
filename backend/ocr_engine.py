@@ -293,8 +293,7 @@ class OllamaVLMEngine(OCREngine):
             "options": {
                 "temperature": 0,
                 "num_predict": 384,
-                "num_ctx": 2048,
-                "num_gpu": 99,
+                "num_ctx": 1024,
             },
         }
         try:

@@ -1043,18 +1043,17 @@ def test_ollama_zone_strip_compact_json_and_hybrid_fallback(tmp_path: Path) -> N
     from backend.image_ops import read_image, save_zone_strip
     from backend.ocr_engine import HybridLocalOCREngine, OCRResult, OllamaVLMEngine
 
-    # 1. save_zone_strip creates a resized strip image <= max_width
+    # 1. save_zone_strip creates a resized strip image <= default max_width (360)
     sheet_path = _create_synthetic_sheet(tmp_path / "strip_src.png", num_pairs=1, num_rows=4)
     strip_out = tmp_path / "strip_out.jpg"
     save_zone_strip(
         sheet_path,
         {"x": 0.08, "y": 0.13, "w": 0.84, "h": 0.78, "split_ratio": 0.52},
         strip_out,
-        max_width=480,
     )
     assert strip_out.exists()
     strip_img = read_image(strip_out)
-    assert strip_img.shape[1] == 480
+    assert strip_img.shape[1] == 360
 
     # 2. OllamaVLMEngine.recognize_zone_strip accepts compact & full JSON keys
     eng = OllamaVLMEngine(model="qwen2.5vl:3b")
@@ -1085,9 +1084,9 @@ def test_ollama_zone_strip_compact_json_and_hybrid_fallback(tmp_path: Path) -> N
     assert sent_payload["options"] == {
         "temperature": 0,
         "num_predict": 384,
-        "num_ctx": 2048,
-        "num_gpu": 99,
+        "num_ctx": 1024,
     }
+    assert "num_gpu" not in sent_payload["options"]
 
     # 3. HybridLocalOCREngine skips Ollama on confident valid rows, calls it on weak rows
     fake_rapid = MagicMock()

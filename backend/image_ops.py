@@ -422,7 +422,7 @@ def save_zone_strip(
     zone: dict[str, Any],
     output_path: str | Path,
     *,
-    max_width: int = 480,
+    max_width: int = 360,
 ) -> Path:
     """Crop a full zone column pair into a single compact high-contrast strip for VLM OCR.
 

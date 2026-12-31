@@ -378,3 +378,23 @@
      - Added `test_ollama_pair_no_double_fallback_and_runtime_status` and `test_hybrid_mode_uses_at_most_one_strip_per_zone_and_cancel_ocr` (verifying 1 strip call when multiple rows fail, selective row replacement, 0 strip calls when all pass, 0 `ollama.recognize_zone_pair()` calls, `/api/system/info` `"ollama_runtime"`, and clean `POST /api/sheets/{id}/ocr/cancel`).
 - **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**26 passed, 0 failed**, `2.65s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` review and GitHub push.
+
+---
+
+## 2026-12-31 — Session 1 (GTX 1650 VRAM Footprint Reduction & GPU Diagnostic Script)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Root Cause:** On the user's GTX 1650 (4 GB VRAM) Windows Desktop PC, `#pill-ollama-gpu` still reported **CPU 100%** with `qwen2.5vl:3b`, likely due to tight free VRAM (~3.0 GB), forced `"num_gpu": 99`, oversized `num_ctx: 2048` / `480px` strip vision tokens, or missing low-VRAM Ollama env vars / outdated NVIDIA driver.
+- **Implemented Changes:**
+  1. **Lowered VRAM Footprint (`backend/ocr_engine.py`, `backend/image_ops.py`, `backend/app.py`):**
+     - `OllamaVLMEngine._call_generate()`: reduced `"num_ctx"` from `2048` to `1024` (halving KV cache) and removed `"num_gpu": 99` so Ollama's automatic VRAM allocator offloads as many layers as fit in available VRAM instead of risking a full CPU fallback on 4 GB cards.
+     - `save_zone_strip()`: lowered default `max_width` from `480` to `360` to shrink vision image patch/token count while preserving digit clarity.
+     - `backend/app.py`: removed explicit `max_width=480` overrides at both `save_zone_strip()` call sites (Ollama and Hybrid strip paths) so they inherit the new `360` default.
+  2. **1-Click Windows GPU Diagnostic & Optimizer (`scripts/fix_ollama_gpu.bat`):**
+     - Queries `nvidia-smi` for GPU name, driver version, total VRAM, and free VRAM; warns clearly if `nvidia-smi` is missing or driver major version `< 531` (via dedicated `:check_driver` subroutine to avoid `cmd.exe` block-parsing issues).
+     - Persists (`setx`) and exports low-VRAM Ollama env vars: `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_NUM_PARALLEL=1`.
+     - Cleanly stops `ollama.exe` / `"ollama app.exe"`, restarts `ollama serve` minimized, waits 3s, runs a tiny `qwen2.5vl:3b` warm-up request (`num_ctx: 1024`, `num_predict: 1`), and prints `ollama ps`.
+  3. **Tests (`tests/test_api_and_image.py`):**
+     - Updated `test_ollama_zone_strip_compact_json_and_hybrid_fallback` to assert `save_zone_strip` default width `360`, `"num_ctx": 1024`, and absence of `"num_gpu"`.
+- **Verification:** `.venv/bin/pytest -v` passed (**26 passed, 0 failed**, `2.63s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` review and GitHub push.
