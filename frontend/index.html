@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ระบบอ่านโพยหวย &amp; คำนวณยอด (Lotto Sheet OCR)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6">
+  <link rel="stylesheet" href="/static/styles.css?v=7">
 </head>
 <body>
   <!-- Top Navigation Bar -->
@@ -352,23 +352,54 @@
         <!-- Zone Cards Container -->
         <div id="verify-zones-container" class="verify-zones-container"></div>
 
-        <!-- Calculation Loading Animation Card (lightweight pure CSS) -->
+        <!-- Calculation Loading Animation Card (empathetic 4-step progress, lightweight pure CSS) -->
         <div id="calc-loading-card" class="card calc-loading-card hidden" role="status" aria-live="polite">
-          <div class="calc-loading-row">
-            <div class="calc-spinner-ring" aria-hidden="true"></div>
+          <div class="calc-loading-header">
+            <div class="calc-stage-icon" id="calc-stage-icon" aria-hidden="true">
+              <div class="calc-spinner-ring"></div>
+              <span class="calc-check-glyph">&#10003;</span>
+            </div>
             <div class="calc-loading-text">
-              <strong>กำลังคำนวณยอด ตรวจรางวัล และบันทึก Audit Log...</strong>
-              <span class="muted-text">กำลังประมวลผลตัวเลขแบบความแม่นยำสูง (Exact Decimal)</span>
+              <strong id="calc-stage-title">กำลังคำนวณยอด &amp; ตรวจรางวัล...</strong>
+              <span class="muted-text" id="calc-stage-meta">กำลังเตรียมข้อมูลรายการ...</span>
+            </div>
+            <div class="calc-loading-stats">
+              <span class="calc-stage-timer" id="calc-stage-timer">0.0 วิ</span>
+              <span class="calc-progress-pct" id="calc-progress-pct">0%</span>
             </div>
           </div>
           <div class="calc-progress-track" aria-hidden="true">
-            <div class="calc-progress-bar"></div>
+            <div class="calc-progress-fill" id="calc-progress-fill" style="width: 0%"></div>
           </div>
+          <ol class="calc-steps-list" aria-label="ขั้นตอนการคำนวณ">
+            <li class="calc-step pending" id="calc-step-1">
+              <span class="calc-step-indicator" aria-hidden="true"></span>
+              <span class="calc-step-label">ตรวจสอบความถูกต้องของรายการ &amp; กติกาอัตราจ่าย</span>
+            </li>
+            <li class="calc-step pending" id="calc-step-2">
+              <span class="calc-step-indicator" aria-hidden="true"></span>
+              <span class="calc-step-label">แยกยอด เต็ง / โต๊ด / 2 ตัว และคำนวณส่วนลด</span>
+            </li>
+            <li class="calc-step pending" id="calc-step-3">
+              <span class="calc-step-indicator" aria-hidden="true"></span>
+              <span class="calc-step-label">เทียบผลรางวัล &amp; ตรวจสอบเลขอั้นประจำงวด</span>
+            </li>
+            <li class="calc-step pending" id="calc-step-4">
+              <span class="calc-step-indicator" aria-hidden="true"></span>
+              <span class="calc-step-label">บันทึก Audit Log และสรุปยอดสุทธิ</span>
+            </li>
+          </ol>
         </div>
 
         <!-- Calculation Summary & Audit Log -->
         <div id="calc-results-section" class="calc-results-section hidden">
           <div class="card">
+            <div id="calc-verdict-banner" class="calc-verdict-banner verdict-pending hidden" role="status" aria-live="polite">
+              <span id="calc-verdict-text" class="calc-verdict-text"></span>
+              <button type="button" id="btn-verdict-winners" class="btn btn-sm calc-verdict-btn hidden">ดูเฉพาะรายการที่ถูก</button>
+              <button type="button" id="btn-verdict-settings" class="btn btn-secondary btn-sm calc-verdict-btn hidden" data-goto-tab="settings">ไปใส่ผลรางวัล (แท็บ 4)</button>
+            </div>
+
             <div class="card-header">
               <h2>สรุปผลการคำนวณ &amp; ตรวจรางวัล</h2>
               <div class="inline-controls">
@@ -741,7 +772,7 @@
     </div>
   </div>
 
-  <script src="/static/canvas_zones.js?v=6"></script>
-  <script src="/static/app.js?v=6"></script>
+  <script src="/static/canvas_zones.js?v=7"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 </html>

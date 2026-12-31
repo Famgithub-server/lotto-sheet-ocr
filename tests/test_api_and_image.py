@@ -259,10 +259,13 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css?v=6" in index_res.text
-        assert "/static/canvas_zones.js?v=6" in index_res.text
-        assert "/static/app.js?v=6" in index_res.text
+        assert "/static/styles.css?v=7" in index_res.text
+        assert "/static/canvas_zones.js?v=7" in index_res.text
+        assert "/static/app.js?v=7" in index_res.text
         assert "calc-loading-card" in index_res.text
+        assert "calc-step-1" in index_res.text
+        assert "calc-step-4" in index_res.text
+        assert "calc-verdict-banner" in index_res.text
         assert "ocr-progress-card" in index_res.text
         assert "metric-grand-target-input" in index_res.text
         assert "draw-summary-card" in index_res.text

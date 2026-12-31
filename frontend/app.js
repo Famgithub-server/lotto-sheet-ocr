@@ -59,6 +59,7 @@
     isCalculating: false,
     lastOfflineToastAt: 0,
     ocrPollTimer: null,
+    kpiAnimRafId: null,
   };
 
   const OCR_ENGINE_LABELS = {
@@ -1474,10 +1475,101 @@
     };
   }
 
+  function prefersReducedMotion() {
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+
+  function cancelKpiAnimation() {
+    if (state.kpiAnimRafId !== null) {
+      cancelAnimationFrame(state.kpiAnimRafId);
+      state.kpiAnimRafId = null;
+    }
+  }
+
+  // Exact BigInt-based ease-out cubic count-up so money values never lose precision
+  function animateKpiCounters(targets) {
+    cancelKpiAnimation();
+    if (!targets.length) return;
+    if (prefersReducedMotion()) {
+      for (const item of targets) {
+        item.el.textContent = item.finalText;
+      }
+      return;
+    }
+    const durationMs = 460;
+    const startTs = performance.now();
+    const tick = (now) => {
+      const elapsed = now - startTs;
+      const t = Math.min(1, Math.max(0, elapsed / durationMs));
+      if (t >= 1) {
+        for (const item of targets) {
+          item.el.textContent = item.finalText;
+        }
+        state.kpiAnimRafId = null;
+        return;
+      }
+      const eased = 1 - Math.pow(1 - t, 3);
+      const bps = BigInt(Math.round(eased * 10000));
+      for (const item of targets) {
+        const curCents = (item.targetCents * bps) / 10000n;
+        const prefix = item.showPlus && curCents > 0n ? "+" : "";
+        item.el.textContent = `${prefix}${fmtNumberStr(centsToStr(curCents))}`;
+      }
+      state.kpiAnimRafId = requestAnimationFrame(tick);
+    };
+    state.kpiAnimRafId = requestAnimationFrame(tick);
+  }
+
+  function getActiveDrawInfo() {
+    const drawId =
+      (state.activeSheet && state.activeSheet.draw_period_id) ||
+      (state.activeCalculations && state.activeCalculations[0] && state.activeCalculations[0].draw_period_id) ||
+      null;
+    if (!drawId) return null;
+    if (state.selectedDrawDetail && Number(state.selectedDrawDetail.id) === Number(drawId)) {
+      return state.selectedDrawDetail;
+    }
+    return state.draws.find((d) => Number(d.id) === Number(drawId)) || null;
+  }
+
+  function drawHasWinningNumbers(draw) {
+    if (!draw) return false;
+    return Boolean(draw.prize_1st_last3 || draw.prize_1st_last2 || draw.prize_bottom_2);
+  }
+
+  function setCalcProgressState({ stepIndex = 1, percent = 0, title = "", meta = "", complete = false }) {
+    const card = $("calc-loading-card");
+    const titleEl = $("calc-stage-title");
+    const metaEl = $("calc-stage-meta");
+    const pctEl = $("calc-progress-pct");
+    const fillEl = $("calc-progress-fill");
+    if (!card) return;
+    card.classList.toggle("is-complete", Boolean(complete));
+    if (titleEl && title) titleEl.textContent = title;
+    if (metaEl && meta !== undefined && meta !== "") metaEl.textContent = meta;
+    const clampedPct = Math.max(0, Math.min(100, Math.round(percent)));
+    if (pctEl) pctEl.textContent = `${clampedPct}%`;
+    if (fillEl) fillEl.style.width = `${clampedPct}%`;
+
+    for (let i = 1; i <= 4; i += 1) {
+      const li = $(`calc-step-${i}`);
+      if (!li) continue;
+      li.classList.remove("pending", "active", "done");
+      if (complete || i < stepIndex) {
+        li.classList.add("done");
+      } else if (i === stepIndex) {
+        li.classList.add("active");
+      } else {
+        li.classList.add("pending");
+      }
+    }
+  }
+
   function renderCalculationSection() {
     const sec = $("calc-results-section");
     const records = state.activeCalculations || [];
     if (state.isCalculating || (!records.length && !state.activeCalcSummary)) {
+      cancelKpiAnimation();
       sec.classList.add("hidden");
       sec.classList.remove("calc-reveal");
       return;
@@ -1486,38 +1578,89 @@
     state.justCalculated = false;
     sec.classList.remove("hidden");
     sec.classList.remove("calc-reveal");
-    if (animateNow) {
+    if (animateNow && !prefersReducedMotion()) {
       // Force reflow so the fadeSlideUp keyframe replays cleanly on every calculation
       void sec.offsetWidth;
       sec.classList.add("calc-reveal");
     }
     const sum = state.activeCalcSummary || buildSummaryFromRecords(records);
     const activeRecords = sum.records || records;
+    const totalCount = Number(sum.total_records !== undefined ? sum.total_records : activeRecords.length);
+    const winCount = Number(sum.winning_records || 0);
+    const winnersOnly = $("filter-winners-only").checked;
+
+    // Instant Human-Readable Verdict Banner
+    const verdictBanner = $("calc-verdict-banner");
+    const verdictText = $("calc-verdict-text");
+    const verdictWinBtn = $("btn-verdict-winners");
+    const verdictSetBtn = $("btn-verdict-settings");
+    if (verdictBanner && verdictText) {
+      verdictBanner.classList.remove("hidden", "verdict-win", "verdict-nowin", "verdict-pending");
+      verdictWinBtn.classList.add("hidden");
+      verdictSetBtn.classList.add("hidden");
+      const activeDraw = getActiveDrawInfo();
+      if (winCount > 0) {
+        verdictBanner.classList.add("verdict-win");
+        verdictText.textContent = `🎉 ถูกรางวัล ${fmtNumberStr(winCount)} รายการ — รวมยอดจ่าย ${fmtNumberStr(sum.total_payout)} บาท!`;
+        verdictWinBtn.textContent = winnersOnly ? "แสดงทุกรายการ" : "ดูเฉพาะรายการที่ถูก";
+        verdictWinBtn.classList.remove("hidden");
+      } else if (drawHasWinningNumbers(activeDraw)) {
+        verdictBanner.classList.add("verdict-nowin");
+        verdictText.textContent = `✓ ตรวจรางวัลครบแล้ว (${fmtNumberStr(totalCount)} รายการ) — ไม่มีรายการถูกรางวัลในแผ่นนี้`;
+      } else {
+        verdictBanner.classList.add("verdict-pending");
+        verdictText.textContent = `✓ สรุปยอดซื้อเรียบร้อย (${fmtNumberStr(totalCount)} รายการ) — รอใส่ผลรางวัลในแท็บ 4 เพื่อตรวจรางวัล`;
+        verdictSetBtn.classList.remove("hidden");
+      }
+    }
 
     $("btn-export-csv").href = `/api/sheets/${state.activeSheetId}/export/csv`;
     $("btn-export-xlsx").href = `/api/sheets/${state.activeSheetId}/export/xlsx`;
 
-    $("kpi-gross").textContent = fmtNumberStr(sum.total_gross);
-    $("kpi-discount").textContent = fmtNumberStr(sum.total_discount);
-    $("kpi-net-cost").textContent = fmtNumberStr(sum.total_net_cost);
-    $("kpi-payout").textContent = fmtNumberStr(sum.total_payout);
+    const grossEl = $("kpi-gross");
+    const discountEl = $("kpi-discount");
+    const netCostEl = $("kpi-net-cost");
+    const payoutEl = $("kpi-payout");
+    const profitEl = $("kpi-profit");
 
-    const payoutCard = $("kpi-payout").closest(".kpi-card");
+    const agentCents = toCents(sum.agent_net_result);
+    const custCents = toCents(sum.customer_net_result);
+    const finalGross = fmtNumberStr(sum.total_gross);
+    const finalDiscount = fmtNumberStr(sum.total_discount);
+    const finalNetCost = fmtNumberStr(sum.total_net_cost);
+    const finalPayout = fmtNumberStr(sum.total_payout);
+    const finalProfit = `${agentCents > 0n ? "+" : ""}${fmtNumberStr(sum.agent_net_result)}`;
+
+    if (animateNow && !prefersReducedMotion()) {
+      animateKpiCounters([
+        { el: grossEl, targetCents: toCents(sum.total_gross), finalText: finalGross, showPlus: false },
+        { el: discountEl, targetCents: toCents(sum.total_discount), finalText: finalDiscount, showPlus: false },
+        { el: netCostEl, targetCents: toCents(sum.total_net_cost), finalText: finalNetCost, showPlus: false },
+        { el: payoutEl, targetCents: toCents(sum.total_payout), finalText: finalPayout, showPlus: false },
+        { el: profitEl, targetCents: agentCents, finalText: finalProfit, showPlus: true },
+      ]);
+    } else {
+      cancelKpiAnimation();
+      grossEl.textContent = finalGross;
+      discountEl.textContent = finalDiscount;
+      netCostEl.textContent = finalNetCost;
+      payoutEl.textContent = finalPayout;
+      profitEl.textContent = finalProfit;
+    }
+
+    const payoutCard = payoutEl.closest(".kpi-card");
     if (payoutCard) {
       payoutCard.classList.remove("winner-pulse");
-      if (animateNow && Number(sum.winning_records) > 0) {
+      if (animateNow && !prefersReducedMotion() && winCount > 0) {
         void payoutCard.offsetWidth;
         payoutCard.classList.add("winner-pulse");
       }
     }
 
-    const agentCents = toCents(sum.agent_net_result);
-    const custCents = toCents(sum.customer_net_result);
     const profitCard = $("kpi-profit-card");
     profitCard.classList.remove("kpi-ok", "kpi-err");
     profitCard.classList.add(agentCents >= 0n ? "kpi-ok" : "kpi-err");
     $("kpi-profit-label").textContent = agentCents >= 0n ? "กำไรเจ้ามือ (สุทธิ)" : "เจ้ามือต้องจ่ายเพิ่ม (สุทธิ)";
-    $("kpi-profit").textContent = `${agentCents > 0n ? "+" : ""}${fmtNumberStr(sum.agent_net_result)}`;
     $("kpi-profit-sub").textContent = `ฝั่งลูกค้า: ${custCents > 0n ? "+" : ""}${fmtNumberStr(sum.customer_net_result)} • ถูกรางวัล ${sum.winning_records} ขา`;
 
     // Category breakdown
@@ -1541,14 +1684,13 @@
       : '<tr><td colspan="7" class="empty-cell">ไม่มีข้อมูลแยกประเภท</td></tr>';
 
     // Audit records
-    const winnersOnly = $("filter-winners-only").checked;
     const filtered = winnersOnly ? activeRecords.filter((r) => r.is_winner) : activeRecords;
     const auditBody = $("calc-audit-tbody");
     auditBody.innerHTML = filtered.length
       ? filtered
           .map(
             (r) => `
-            <tr class="${r.is_winner ? `audit-winner-row${animateNow ? " winner-pulse" : ""}` : ""}">
+            <tr class="${r.is_winner ? `audit-winner-row${animateNow && !prefersReducedMotion() ? " winner-pulse" : ""}` : ""}">
               <td class="mono-input"><strong>${esc(r.number)}</strong></td>
               <td>${esc(r.category)}</td>
               <td class="muted-text">${esc(r.calculation_type)}</td>
@@ -1891,48 +2033,177 @@
       const btn = $("btn-calculate-sheet");
       const loadingCard = $("calc-loading-card");
       const resultsSec = $("calc-results-section");
+      const timerEl = $("calc-stage-timer");
       const origHtml = btn.innerHTML;
+      const reduced = prefersReducedMotion();
+      const nonBlankCount = state.activeEntries.filter((e) => !e.is_blank).length;
+      const activeDraw = getActiveDrawInfo();
+      const drawLabel = activeDraw
+        ? activeDraw.label || activeDraw.draw_date
+        : "ยังไม่ระบุงวด";
+      const metaText = `กำลังประมวลผล ${fmtNumberStr(nonBlankCount)} รายการ • งวด ${drawLabel}`;
+
       btn.disabled = true;
       btn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>กำลังคำนวณ...</span>';
       state.isCalculating = true;
+      cancelKpiAnimation();
       resultsSec.classList.add("hidden");
       resultsSec.classList.remove("calc-reveal");
-      loadingCard.classList.remove("hidden");
-      loadingCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      loadingCard.classList.remove("hidden", "is-complete");
+      setCalcProgressState({
+        stepIndex: 1,
+        percent: 25,
+        title: "กำลังคำนวณยอด & ตรวจรางวัล...",
+        meta: metaText,
+        complete: false,
+      });
+      if (timerEl) timerEl.textContent = "0.0 วิ";
+      loadingCard.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "nearest" });
+
+      const startedAt = performance.now();
+      const elapsedTimer = setInterval(() => {
+        if (timerEl) {
+          timerEl.textContent = `${((performance.now() - startedAt) / 1000).toFixed(1)} วิ`;
+        }
+      }, 100);
+
+      let apiDone = false;
+      let apiError = null;
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
       try {
         if (state.entriesDirty) {
+          setCalcProgressState({
+            stepIndex: 1,
+            percent: 20,
+            title: "กำลังบันทึกตัวเลข & ตรวจสอบรายการ...",
+            meta: metaText,
+            complete: false,
+          });
           await saveDirtyEntries();
         }
-        const minTransition = new Promise((resolve) => setTimeout(resolve, 360));
-        const [res] = await Promise.all([
-          apiFetch(`/api/sheets/${state.activeSheetId}/calculate`, {
-            method: "POST",
-            body: JSON.stringify({}),
-          }),
-          minTransition,
-        ]);
+
+        // Fire the real calculation API immediately in parallel with visual stage progression
+        const calcPromise = apiFetch(`/api/sheets/${state.activeSheetId}/calculate`, {
+          method: "POST",
+          body: JSON.stringify({}),
+        }).then(
+          (data) => {
+            apiDone = true;
+            return data;
+          },
+          (err) => {
+            apiDone = true;
+            apiError = err;
+            throw err;
+          }
+        );
+
+        let res;
+        if (reduced) {
+          res = await calcPromise;
+        } else {
+          const stepMs = 220;
+          const abortableSleep = (ms) =>
+            new Promise((resolve) => {
+              const id = setTimeout(resolve, ms);
+              calcPromise.catch(() => {
+                clearTimeout(id);
+                resolve();
+              });
+            });
+
+          // Stage 1 -> 2 -> 3 smoothly (~220ms each) while API runs in parallel
+          setCalcProgressState({
+            stepIndex: 1,
+            percent: 25,
+            title: "กำลังคำนวณยอด & ตรวจรางวัล...",
+            meta: metaText,
+            complete: false,
+          });
+          await abortableSleep(stepMs);
+          if (apiError) throw apiError;
+
+          setCalcProgressState({
+            stepIndex: 2,
+            percent: 55,
+            title: "กำลังแยกยอด & คำนวณส่วนลด...",
+            meta: metaText,
+            complete: false,
+          });
+          await abortableSleep(stepMs);
+          if (apiError) throw apiError;
+
+          setCalcProgressState({
+            stepIndex: 3,
+            percent: 85,
+            title: "กำลังเทียบผลรางวัล & ตรวจสอบเลขอั้น...",
+            meta: metaText,
+            complete: false,
+          });
+          if (!apiDone) {
+            // Smoothly hold Stage 3 with live elapsed timer until the API resolves
+            res = await calcPromise;
+          } else {
+            await abortableSleep(stepMs);
+            res = await calcPromise;
+          }
+
+          // Tick Stage 4 to 100% + green checkmark so the user sees all 4 steps complete
+          setCalcProgressState({
+            stepIndex: 4,
+            percent: 100,
+            title: "✓ เสร็จสมบูรณ์!",
+            meta: `สรุปผลครบ ${fmtNumberStr(res.summary.total_records)} รายการ • ถูกรางวัล ${fmtNumberStr(res.summary.winning_records)} ขา`,
+            complete: true,
+          });
+          if (timerEl) {
+            timerEl.textContent = `${((performance.now() - startedAt) / 1000).toFixed(1)} วิ`;
+          }
+          await sleep(220);
+        }
+
         state.activeSheet = res.sheet;
         state.activeCalcSummary = res.summary;
         state.activeCalculations = (res.summary && res.summary.records) || [];
         state.isCalculating = false;
         state.justCalculated = true;
         loadingCard.classList.add("hidden");
+        loadingCard.classList.remove("is-complete");
         renderVerifyTab();
         refreshSheets();
-        showToast(`คำนวณสำเร็จ! ถูกรางวัล ${res.summary.winning_records} ขา • เงินรางวัล ${fmtNumberStr(res.summary.total_payout)} บาท`, "ok", 5000);
-        resultsSec.scrollIntoView({ behavior: "smooth", block: "start" });
+        showToast(
+          `คำนวณสำเร็จ! ถูกรางวัล ${res.summary.winning_records} ขา • เงินรางวัล ${fmtNumberStr(res.summary.total_payout)} บาท`,
+          "ok",
+          5000
+        );
+        resultsSec.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
       } catch (err) {
         state.isCalculating = false;
         loadingCard.classList.add("hidden");
+        loadingCard.classList.remove("is-complete");
         renderCalculationSection();
         if (!err.isNetworkError) {
           showToast(`คำนวณไม่สำเร็จ: ${err.message}`, "err", 6000);
         }
       } finally {
+        clearInterval(elapsedTimer);
         state.isCalculating = false;
         loadingCard.classList.add("hidden");
+        loadingCard.classList.remove("is-complete");
         btn.disabled = false;
         btn.innerHTML = origHtml;
+      }
+    });
+
+    $("btn-verdict-winners").addEventListener("click", () => {
+      const filterCb = $("filter-winners-only");
+      filterCb.checked = !filterCb.checked;
+      renderCalculationSection();
+      const auditBody = $("calc-audit-tbody");
+      if (auditBody) {
+        const table = auditBody.closest(".table-wrap") || auditBody;
+        table.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
       }
     });
 
@@ -2172,6 +2443,10 @@
           }),
         });
         state.selectedDrawDetail = updated;
+        const drawIdx = state.draws.findIndex((d) => Number(d.id) === Number(updated.id));
+        if (drawIdx >= 0) {
+          state.draws[drawIdx] = Object.assign({}, state.draws[drawIdx], updated);
+        }
         $("win-last2").value = updated.prize_1st_last2 || "";
         $("settings-draw-status").textContent = updated.status;
         $("settings-draw-status").className = `status-badge status-${updated.status}`;

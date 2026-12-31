@@ -323,3 +323,22 @@
      - Updated `test_frontend_static_assets_served` to `?v=6` (and verified `.hint-pill-btn` / `data-apply-hint-number`), expanded `test_ollama_zone_strip_compact_json_and_hybrid_fallback` for non-multiple-of-5 fallback and prompt checks, and added `test_prepare_cell_suppresses_border_lines_and_api_returns_hints`.
 - **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**24 passed, 0 failed**, `2.34s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` review and GitHub push.
+
+---
+
+## 2026-12-31 — Session 1 (Empathetic 4-Step Calculation Animation & Verdict Banner)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Changes (`frontend/` — Cache-Busted to `?v=7`, pure CSS + lightweight Vanilla JS):**
+  1. **4-Step Live Calculation Progress Card (`frontend/index.html`, `frontend/styles.css`):**
+     - Upgraded `#calc-loading-card` with `#calc-stage-icon` (spinner ring morphing into green `✓` on completion), `#calc-stage-title`, `#calc-stage-meta` (entry count & draw label), live `#calc-stage-timer` (`0.0 วิ`), determinate `#calc-progress-fill` / `#calc-progress-pct` (`0%` → `25%` → `55%` → `85%` → `100%`), and 4 checklist items (`#calc-step-1`..`#calc-step-4`) transitioning `pending` → `active` (pulsing blue dot) → `done` (green `✓`).
+     - Added lightweight CSS `transform`/`opacity`/`width`/`background-color` transitions and full `@media (prefers-reduced-motion: reduce)` handling.
+  2. **Parallel API Progression, Exact KPI Count-Up & Verdict Banner (`frontend/app.js`):**
+     - Fires `POST /api/sheets/{id}/calculate` immediately in parallel with smooth ~220ms stage transitions (holding Stage 3 with live elapsed timer on slower requests, aborting immediately on error), ticking Stage 4 to `100%` + green `✓ เสร็จสมบูรณ์!` (~220ms pause) before revealing `#calc-results-section` (~0.9–1.1s total on fast local calls).
+     - Added exact `BigInt` basis-point ease-out cubic `requestAnimationFrame` count-up (`~460ms`) on `total_gross`, `total_discount`, `total_net_cost`, `total_payout`, and `agent_net_result` when `state.justCalculated` is true, always writing the exact formatted final string on the final frame (zero float rounding).
+     - Added `#calc-verdict-banner` at the top of `#calc-results-section` with celebratory gold/green winning summary + `"ดูเฉพาะรายการที่ถูก"` toggle-and-scroll button (`#btn-verdict-winners`), calm blue no-winner banner when draw results are set, and neutral pending-results banner with shortcut to Tab 4 when winning numbers are unset.
+     - Updated `state.draws` inline after saving winning numbers in Tab 4 so Tab 3 verdict state stays immediately accurate, and skipped artificial delays/count-ups when `prefers-reduced-motion: reduce` is enabled.
+  3. **Cache-Busting & Tests (`frontend/index.html`, `tests/test_api_and_image.py`):**
+     - Bumped static asset URLs to `?v=7` and updated `test_frontend_static_assets_served` to assert `?v=7`, `calc-step-1`, `calc-step-4`, and `calc-verdict-banner`.
+- **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**24 passed, 0 failed**, `2.53s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` review and GitHub push.
