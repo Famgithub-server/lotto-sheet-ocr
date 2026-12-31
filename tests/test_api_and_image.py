@@ -259,9 +259,10 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css?v=3" in index_res.text
-        assert "/static/canvas_zones.js?v=3" in index_res.text
-        assert "/static/app.js?v=3" in index_res.text
+        assert "/static/styles.css?v=4" in index_res.text
+        assert "/static/canvas_zones.js?v=4" in index_res.text
+        assert "/static/app.js?v=4" in index_res.text
+        assert "calc-loading-card" in index_res.text
         assert "ระบบอ่านโพยหวย" in index_res.text
 
         for asset_path, expected_type in (

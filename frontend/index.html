@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ระบบอ่านโพยหวย &amp; คำนวณยอด (Lotto Sheet OCR)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3">
+  <link rel="stylesheet" href="/static/styles.css?v=4">
 </head>
 <body>
   <!-- Top Navigation Bar -->
@@ -336,6 +336,20 @@
         <!-- Zone Cards Container -->
         <div id="verify-zones-container" class="verify-zones-container"></div>
 
+        <!-- Calculation Loading Animation Card (lightweight pure CSS) -->
+        <div id="calc-loading-card" class="card calc-loading-card hidden" role="status" aria-live="polite">
+          <div class="calc-loading-row">
+            <div class="calc-spinner-ring" aria-hidden="true"></div>
+            <div class="calc-loading-text">
+              <strong>กำลังคำนวณยอด ตรวจรางวัล และบันทึก Audit Log...</strong>
+              <span class="muted-text">กำลังประมวลผลตัวเลขแบบความแม่นยำสูง (Exact Decimal)</span>
+            </div>
+          </div>
+          <div class="calc-progress-track" aria-hidden="true">
+            <div class="calc-progress-bar"></div>
+          </div>
+        </div>
+
         <!-- Calculation Summary & Audit Log -->
         <div id="calc-results-section" class="calc-results-section hidden">
           <div class="card">
@@ -641,7 +655,7 @@
     </div>
   </div>
 
-  <script src="/static/canvas_zones.js?v=3"></script>
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/canvas_zones.js?v=4"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

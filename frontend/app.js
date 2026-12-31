@@ -55,6 +55,9 @@
     mapper: null,
     selectedZoneIndex: -1,
     uploadFile: null,
+    justCalculated: false,
+    isCalculating: false,
+    lastOfflineToastAt: 0,
   };
 
   // -------------------------------------------------------------------------
@@ -148,12 +151,31 @@
     }, duration);
   }
 
+  const OFFLINE_MSG =
+    "เชื่อมต่อเครื่อง Desktop ไม่ได้ — กรุณาเปิดคอม/เซิร์ฟเวอร์ หรือดับเบิลคลิก wake_desktop.bat บน Notebook";
+
+  function notifyDesktopOffline() {
+    const now = Date.now();
+    if (now - state.lastOfflineToastAt > 5000) {
+      state.lastOfflineToastAt = now;
+      showToast(OFFLINE_MSG, "err", 7000);
+    }
+  }
+
   async function apiFetch(url, options = {}) {
     const headers = Object.assign({}, options.headers || {});
     if (options.body && !(options.body instanceof FormData) && !headers["Content-Type"]) {
       headers["Content-Type"] = "application/json";
     }
-    const resp = await fetch(url, Object.assign({}, options, { headers }));
+    let resp;
+    try {
+      resp = await fetch(url, Object.assign({}, options, { headers }));
+    } catch (_networkErr) {
+      notifyDesktopOffline();
+      const err = new Error(OFFLINE_MSG);
+      err.isNetworkError = true;
+      throw err;
+    }
     let data = null;
     const ct = resp.headers.get("content-type") || "";
     if (ct.includes("application/json")) {
@@ -263,7 +285,9 @@
       $("pill-lan-url").className = "status-pill status-err";
       $("pill-ocr-status").textContent = "OCR: ไม่ทราบสถานะ";
       $("pill-ocr-status").className = "status-pill status-err";
-      showToast(`ไม่สามารถโหลดข้อมูลระบบ: ${err.message}`, "err");
+      if (!err.isNetworkError) {
+        showToast(`ไม่สามารถโหลดข้อมูลระบบ: ${err.message}`, "err");
+      }
     }
   }
 
@@ -836,9 +860,9 @@
         return;
       }
       const btn = $("btn-save-and-ocr");
-      const origText = btn.textContent;
+      const origHtml = btn.innerHTML;
       btn.disabled = true;
-      btn.textContent = "กำลังบันทึก & อ่านเลข...";
+      btn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>กำลังบันทึก &amp; อ่านเลข...</span>';
       try {
         await saveZonesToBackend();
         const engine = $("mapper-ocr-engine").value || "rapidocr";
@@ -861,10 +885,12 @@
         switchTab("verify");
         refreshSheets();
       } catch (err) {
-        showToast(`รัน OCR ไม่สำเร็จ: ${err.message}`, "err", 6000);
+        if (!err.isNetworkError) {
+          showToast(`รัน OCR ไม่สำเร็จ: ${err.message}`, "err", 6000);
+        }
       } finally {
         btn.disabled = false;
-        btn.textContent = origText;
+        btn.innerHTML = origHtml;
       }
     });
   }
@@ -1317,11 +1343,20 @@
   function renderCalculationSection() {
     const sec = $("calc-results-section");
     const records = state.activeCalculations || [];
-    if (!records.length && !state.activeCalcSummary) {
+    if (state.isCalculating || (!records.length && !state.activeCalcSummary)) {
       sec.classList.add("hidden");
+      sec.classList.remove("calc-reveal");
       return;
     }
+    const animateNow = Boolean(state.justCalculated);
+    state.justCalculated = false;
     sec.classList.remove("hidden");
+    sec.classList.remove("calc-reveal");
+    if (animateNow) {
+      // Force reflow so the fadeSlideUp keyframe replays cleanly on every calculation
+      void sec.offsetWidth;
+      sec.classList.add("calc-reveal");
+    }
     const sum = state.activeCalcSummary || buildSummaryFromRecords(records);
     const activeRecords = sum.records || records;
 
@@ -1332,6 +1367,15 @@
     $("kpi-discount").textContent = fmtNumberStr(sum.total_discount);
     $("kpi-net-cost").textContent = fmtNumberStr(sum.total_net_cost);
     $("kpi-payout").textContent = fmtNumberStr(sum.total_payout);
+
+    const payoutCard = $("kpi-payout").closest(".kpi-card");
+    if (payoutCard) {
+      payoutCard.classList.remove("winner-pulse");
+      if (animateNow && Number(sum.winning_records) > 0) {
+        void payoutCard.offsetWidth;
+        payoutCard.classList.add("winner-pulse");
+      }
+    }
 
     const agentCents = toCents(sum.agent_net_result);
     const custCents = toCents(sum.customer_net_result);
@@ -1370,7 +1414,7 @@
       ? filtered
           .map(
             (r) => `
-            <tr class="${r.is_winner ? "audit-winner-row" : ""}">
+            <tr class="${r.is_winner ? `audit-winner-row${animateNow ? " winner-pulse" : ""}` : ""}">
               <td class="mono-input"><strong>${esc(r.number)}</strong></td>
               <td>${esc(r.category)}</td>
               <td class="muted-text">${esc(r.calculation_type)}</td>
@@ -1543,26 +1587,50 @@
 
     $("btn-calculate-sheet").addEventListener("click", async () => {
       const btn = $("btn-calculate-sheet");
+      const loadingCard = $("calc-loading-card");
+      const resultsSec = $("calc-results-section");
+      const origHtml = btn.innerHTML;
       btn.disabled = true;
+      btn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>กำลังคำนวณ...</span>';
+      state.isCalculating = true;
+      resultsSec.classList.add("hidden");
+      resultsSec.classList.remove("calc-reveal");
+      loadingCard.classList.remove("hidden");
+      loadingCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
       try {
         if (state.entriesDirty) {
           await saveDirtyEntries();
         }
-        const res = await apiFetch(`/api/sheets/${state.activeSheetId}/calculate`, {
-          method: "POST",
-          body: JSON.stringify({}),
-        });
+        const minTransition = new Promise((resolve) => setTimeout(resolve, 360));
+        const [res] = await Promise.all([
+          apiFetch(`/api/sheets/${state.activeSheetId}/calculate`, {
+            method: "POST",
+            body: JSON.stringify({}),
+          }),
+          minTransition,
+        ]);
         state.activeSheet = res.sheet;
         state.activeCalcSummary = res.summary;
         state.activeCalculations = (res.summary && res.summary.records) || [];
+        state.isCalculating = false;
+        state.justCalculated = true;
+        loadingCard.classList.add("hidden");
         renderVerifyTab();
         refreshSheets();
         showToast(`คำนวณสำเร็จ! ถูกรางวัล ${res.summary.winning_records} ขา • เงินรางวัล ${fmtNumberStr(res.summary.total_payout)} บาท`, "ok", 5000);
-        $("calc-results-section").scrollIntoView({ behavior: "smooth", block: "start" });
+        resultsSec.scrollIntoView({ behavior: "smooth", block: "start" });
       } catch (err) {
-        showToast(`คำนวณไม่สำเร็จ: ${err.message}`, "err", 6000);
+        state.isCalculating = false;
+        loadingCard.classList.add("hidden");
+        renderCalculationSection();
+        if (!err.isNetworkError) {
+          showToast(`คำนวณไม่สำเร็จ: ${err.message}`, "err", 6000);
+        }
       } finally {
+        state.isCalculating = false;
+        loadingCard.classList.add("hidden");
         btn.disabled = false;
+        btn.innerHTML = origHtml;
       }
     });
 

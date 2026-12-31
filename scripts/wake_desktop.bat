@@ -9,7 +9,7 @@ REM ============================================================
 set "DESKTOP_MAC=AA:BB:CC:DD:EE:FF"
 set "DESKTOP_IP=192.168.1.100"
 set "SERVER_PORT=8000"
-set "TIMEOUT_SECONDS=120"
+set "TIMEOUT_SECONDS=90"
 set "BROADCAST_IP=255.255.255.255"
 
 if "%DESKTOP_MAC%"=="AA:BB:CC:DD:EE:FF" (
@@ -26,7 +26,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0wake_desktop.ps1" ^
     -TimeoutSeconds %TIMEOUT_SECONDS% ^
     -BroadcastIp "%BROADCAST_IP%"
 
-if errorlevel 1 (
+set "RC=%ERRORLEVEL%"
+if NOT "%RC%"=="0" (
     pause
-    exit /b %errorlevel%
+    exit /b %RC%
 )

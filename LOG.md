@@ -223,3 +223,22 @@
      - Added `test_init_db_migrates_legacy_sheets_missing_deleted_at` verifying seamless idempotent upgrade on legacy SQLite DBs.
 - **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed and `.venv/bin/pytest -v` passed (all **17 tests**).
 - **Next Step:** Ready for `Gemini Neon (Medium)` review and GitHub push.
+
+---
+
+## 2026-12-31 — Session 1 (Lightweight UI Animations & Smart 3-Case Wake-on-LAN)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Changes:**
+  1. **Lightweight Calculation & OCR Animations + Friendly Offline Notice (`frontend/` — Cache-Busted to `?v=4`):**
+     - `frontend/index.html`: Bumped static asset URLs from `?v=3` to `?v=4` and added `#calc-loading-card` (spinner ring, Thai status copy, shimmer progress bar) right above `#calc-results-section`.
+     - `frontend/styles.css`: Added pure CSS `transform`/`opacity` animations (`.btn-spinner`, `.calc-spinner-ring`, `.calc-progress-bar` shimmer, `@keyframes fadeSlideUp` on `.calc-results-section.calc-reveal`, `@keyframes winnerPulse` / `@keyframes winnerRowFlash` on winning KPI & winner rows) plus `prefers-reduced-motion` handling for 4 GB RAM notebook friendliness.
+     - `frontend/app.js`: Added inline CSS spinners on `#btn-save-and-ocr` and `#btn-calculate-sheet`; guarded `#calc-results-section` during calculation with `state.isCalculating` and a ~360ms minimum transition so the loading card is smoothly visible even on fast local calculations; triggered one-shot `calc-reveal` and `winner-pulse` animations on completion; wrapped `fetch()` in `apiFetch()` with a throttled Thai offline toast when the Desktop server is unreachable.
+     - `tests/test_api_and_image.py`: Updated `test_frontend_static_assets_served` to verify `?v=4` URLs and `#calc-loading-card`.
+  2. **Smart 3-Case Wake-on-LAN & Remote Server Launcher (`scripts/`, `WAKE_ON_LAN.md`):**
+     - `scripts/wake_desktop.ps1` (saved as **UTF-8 with BOM**, PowerShell 5.1+ compatible): Implemented 3-case state machine — (1) `/api/health` 200 OK -> open browser immediately (`exit 0`); (2) Desktop ping succeeds but server down -> remote `schtasks /run /S <DesktopIp> /TN "LottoOCRServer"`, poll 25s, else Thai `MessageBox` warning (`exit 3`); (3) Desktop offline -> send WoL Magic Packets (UDP 9 & 7), poll up to 90s tracking ping state (with one-time remote `schtasks /run` fallback 20s after ping appears), and show distinct Thai `MessageBox` alerts on timeout (`exit 2` never woke up vs. `exit 3` woke up but server unavailable).
+     - `scripts/wake_desktop.bat`: Lowered default `TIMEOUT_SECONDS` to `90` and preserved exact error exit codes on pause.
+     - `scripts/install_autostart.bat`: Keeps creating `LottoSheetOCR.lnk` Startup shortcut and also registers the `LottoOCRServer` Windows Scheduled Task (`/sc onlogon /f`) for remote `schtasks /run` startup.
+     - `WAKE_ON_LAN.md`: Documented the 3-case state machine, exit codes, `LottoOCRServer` task registration, and remote start troubleshooting.
+- **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `scripts/wake_desktop.ps1` static check passed (UTF-8 BOM, CRLF, balanced delimiters, PS 5.1+ syntax, Thai alerts); `.venv/bin/pytest -v` passed (**17 passed, 0 failed**, `1.56s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` review and GitHub push.
