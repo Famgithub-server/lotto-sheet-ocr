@@ -1261,7 +1261,7 @@
     return total;
   }
 
-  const LOW_CONF_THRESHOLD = 0.88;
+  const LOW_CONF_THRESHOLD = 0.85;
 
   function getEntryConfidence(entry) {
     if (!entry || entry.ocr_confidence === null || entry.ocr_confidence === undefined || entry.ocr_confidence === "") {

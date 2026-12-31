@@ -587,3 +587,43 @@
      - Added `test_ollama_model_selection_and_system_info` covering `list_installed_ollama_models()`, `get_ocr_engine()` pass-through for `ollama` and `hybrid`, explicit vs default `is_available()`, `GET /api/system/info`, `POST /api/sheets/{id}/ocr`, and `POST /api/sheets/{id}/zones/{zone_id}/ocr`.
 - **Verification:** `scripts/install_ollama_2b_gpu.bat` confirmed pure ASCII (2,500 bytes); `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**33 passed, 0 failed**, `3.72s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.
+
+---
+
+## 2026-12-31 — Session 1 (Prompt Hallucination Fix, `Lo0->100`, Smart Hybrid Merge & 0.85 Yellow Threshold)
+
+- **Active Model:** Gemini Neon (Medium) *(Screenshot Error Forensics)*
+- **Critical Finding from Real `granite3.2-vision:2b` Hybrid Screenshots:**
+  1. `granite3.2-vision:2b` literally echoed `"318"` and `"200"` from our own prompt example `[{"r":0,"n":"318","p":"200"}]` on 4 separate rows across all 3 zones!
+  2. `Lo0` (cursive `100` in Zone 2 Row 8) became `0` because the regex `^[MNWHmnwh]0[oO0]$` missed leading `L/l` + lowercase `o`.
+  3. `Hybrid` overwrote valid RapidOCR numbers with wrong-digit-length VLM outputs (e.g. replacing a 2-digit column with 3-digit `318`) and replaced both number & price even when only one failed.
+  4. Yellow highlight (`< 0.88`) caught every subtle misread (`074->044`, `836->636`, `60->10`, `23->13`), while `86–87%` rows were all accurate — lowering threshold to `0.85` cuts noise without missing errors.
+- **Delegated to `Gemini Helium (High)` (`?v=14`).**
+
+---
+
+## 2026-12-31 — Session 1 (Prompt Hallucination Fix, `Lo0->100`, Smart Hybrid Merge & 0.85 Threshold Complete)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Changes (Cache-Busted to `?v=14`):**
+  1. **Removed Concrete Example Numbers from Ollama Prompts (`backend/ocr_engine.py`):**
+     - `recognize_zone_strip()`: replaced `[{"r":0,"n":"318","p":"200"}]` with abstract placeholders `[{"r":0,"n":"<digits>","p":"<digits>"}]`, removed concrete example price/permutation numbers (`10, 20, ..., 500`, `65/56`, `316/361/613`), and added `"Read ONLY the actual handwritten ink in the image. Never invent or copy placeholder values."`.
+     - `recognize_zone_pair()`: removed concrete example price numbers (`10, 20, ..., 500`) and added `"Read ONLY the actual handwritten ink in the images. Never invent or copy placeholder values."`.
+     - Confirmed `recognize_digits()` contains zero concrete example numbers.
+  2. **Expanded `100` Lookalike Regex in `clean_digits()` (`backend/ocr_engine.py`):**
+     - Expanded `r"[MNWHmnwh]0[oO0]"` to `r"[MNWHLIl|mnwhl][0oO][0oO]"` so cursive `100` misreads like `"Lo0"` normalize to `"100"`.
+  3. **Field-Level & Digit-Length-Guarded `Hybrid` Merge (`backend/app.py`):**
+     - Replaced whole-row VLM overwrite in `_execute_sheet_ocr()` (`hybrid` branch) with independent per-field merging:
+       - **Number:** replaces `orig_num_res` only when it needed fallback (empty, non-digit, wrong `expected_digits`, or `confidence < engine.conf_threshold`) AND `sr.number` is non-empty digits AND (when `orig_num_res` is non-empty and `expected_digits` is set, `len(sr.number) == expected_digits`).
+       - **Price:** replaces `orig_price_res` only when it needed fallback (empty, non-digit, `<= 0`, `% 5 != 0`, or `confidence < engine.conf_threshold`) AND `sr.price` is a valid positive digit string.
+  4. **Low-Confidence Yellow Threshold & Cache-Busting (`frontend/app.js`, `frontend/index.html`):**
+     - Lowered `LOW_CONF_THRESHOLD` from `0.88` to `0.85`.
+     - Bumped static asset URLs (`styles.css`, `canvas_zones.js`, `app.js`) to `?v=14`.
+  5. **Tests (`tests/test_calculator.py`, `tests/test_api_and_image.py`):**
+     - Added `"Lo0"`, `"lo0"`, `"L00"`, `"I0O"`, and `"|oo"` assertions in `test_clean_digits_thai_and_ocr_lookalikes`.
+     - Updated `test_frontend_static_assets_served` for `?v=14` and `LOW_CONF_THRESHOLD = 0.85`.
+     - Updated `test_ollama_zone_strip_compact_json_and_hybrid_fallback` to verify zero concrete example numbers (`"318"`, `"200"`, etc.) across all 3 Ollama prompts.
+     - Updated existing hybrid tests where confident valid RapidOCR prices (`"100"`, `"10"`) are now preserved instead of overwritten.
+     - Added `test_hybrid_field_level_merge_and_digit_length_guard` covering all field-level preservation and digit-length guard cases.
+- **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**34 passed, 0 failed**, `3.90s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.

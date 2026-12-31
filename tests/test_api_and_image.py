@@ -259,9 +259,9 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css?v=13" in index_res.text
-        assert "/static/canvas_zones.js?v=13" in index_res.text
-        assert "/static/app.js?v=13" in index_res.text
+        assert "/static/styles.css?v=14" in index_res.text
+        assert "/static/canvas_zones.js?v=14" in index_res.text
+        assert "/static/app.js?v=14" in index_res.text
         assert "mapper-ollama-model-wrap" in index_res.text
         assert "mapper-ollama-model" in index_res.text
         assert "btn-export-draw-xlsx" in index_res.text
@@ -299,7 +299,7 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         assert "formatDrawSummaryForLine" in app_js
         assert "entry-row-warn" in app_js
         assert "data-has-warn" in app_js
-        assert "LOW_CONF_THRESHOLD = 0.88" in app_js
+        assert "LOW_CONF_THRESHOLD = 0.85" in app_js
         assert "ไม่ค่อยมั่นใจ" in app_js
         styles_css = client.get("/static/styles.css").text
         assert ".hint-pill-btn" in styles_css
@@ -1163,20 +1163,31 @@ def test_ollama_zone_strip_compact_json_and_hybrid_fallback(tmp_path: Path) -> N
     fake_ollama.recognize_zone_pair.assert_called_once()
 
     # Verify upgraded Ollama prompts include confusable-digit guidance & permutation context
+    # with NO concrete example numbers that small VLMs (e.g. granite3.2-vision:2b) might echo.
     assert "0-9" in prompt_sent
     assert "1 (straight stroke) vs 7" in prompt_sent
     assert "6 (open top hook" in prompt_sent
     assert "multiples of 5 or 10" in prompt_sent
     assert "reversals or permutations" in prompt_sent
+    assert "Never invent or copy placeholder values." in prompt_sent
+    assert '[{"r":0,"n":"<digits>","p":"<digits>"}]' in prompt_sent
+    for forbidden in ("318", "200", "316", "361", "613", "65", "56", "100", "300", "400", "500"):
+        assert forbidden not in prompt_sent, f"Concrete example {forbidden!r} leaked into strip prompt"
 
     with patch.object(eng, "_call_generate", return_value="7") as mock_dig:
         eng.recognize_digits(strip_out)
-    assert "1 (straight stroke) vs 7" in mock_dig.call_args.args[0]
+    dig_prompt = mock_dig.call_args.args[0]
+    assert "1 (straight stroke) vs 7" in dig_prompt
+    for forbidden in ("318", "200", "100", "300", "400", "500"):
+        assert forbidden not in dig_prompt
 
     with patch.object(eng, "_call_generate", return_value='{"number":"65","price":"100"}') as mock_pair:
         eng.recognize_zone_pair(strip_out, strip_out)
     pair_prompt = mock_pair.call_args.args[0]
     assert "0-9" in pair_prompt and "multiples of 5 or 10" in pair_prompt
+    assert "Never invent or copy placeholder values." in pair_prompt
+    for forbidden in ("318", "200", "100", "300", "400", "500"):
+        assert forbidden not in pair_prompt
 
 
 def test_execute_sheet_ocr_uses_single_strip_for_ollama(
@@ -1530,7 +1541,9 @@ def test_hybrid_mode_uses_at_most_one_strip_per_zone_and_cancel_ocr(
         assert mock_strip.call_count == 1
         mock_ollama_pair.assert_not_called()
         entries_a = res_a.json()["entries"]
-        assert entries_a[0]["verified_number"] == "318" and entries_a[0]["verified_price"] == 200
+        # Row 0: RapidOCR number was weak (replaced by "318"), price "100" @ 0.90 was valid (preserved!)
+        assert entries_a[0]["verified_number"] == "318" and entries_a[0]["verified_price"] == 100
+        # Row 1: RapidOCR number was low conf ("456") AND price "106" % 5 != 0 ("100") -> both replaced
         assert entries_a[1]["verified_number"] == "456" and entries_a[1]["verified_price"] == 100
 
         # Case B: Only row 1 fails RapidOCR -> row 0 keeps RapidOCR value, mini-strip sends ONLY row 1
@@ -1568,7 +1581,8 @@ def test_hybrid_mode_uses_at_most_one_strip_per_zone_and_cancel_ocr(
         mock_ollama_pair_b.assert_not_called()
         entries_b = res_b.json()["entries"]
         assert entries_b[0]["verified_number"] == "111" and entries_b[0]["verified_price"] == 100
-        assert entries_b[1]["verified_number"] == "777" and entries_b[1]["verified_price"] == 200
+        # Row 1: number was weak (replaced by "777"), price "100" @ 0.90 was valid (preserved!)
+        assert entries_b[1]["verified_number"] == "777" and entries_b[1]["verified_price"] == 100
 
         # Case C: ALL rows pass RapidOCR -> 0 calls to recognize_zone_strip and 0 ollama pair calls
         with (
@@ -2071,7 +2085,8 @@ def test_mini_strip_dimensions_and_hybrid_chunking(
         assert [e["verified_number"] for e in entries] == [
             "111", "201", "202", "203", "204", "555", "606", "707", "808", "909"
         ]
-        assert [e["verified_price"] for e in entries] == [10, 20, 20, 20, 20, 50, 60, 70, 80, 90]
+        # Confident valid RapidOCR price "10" @ 0.90 on uncertain-number rows MUST be preserved
+        assert [e["verified_price"] for e in entries] == [10, 10, 10, 10, 10, 50, 10, 10, 10, 10]
 
 
 def test_draw_summary_by_customer_winners_and_xlsx_export(
@@ -2368,3 +2383,97 @@ def test_ollama_model_selection_and_system_info(
             )
             assert res_zone.status_code == 200
             assert seen_models == ["granite3.2-vision:2b"]
+
+
+def test_hybrid_field_level_merge_and_digit_length_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hybrid merge updates only failing fields and never clobbers valid-length numbers with wrong-length VLM reads."""
+    from decimal import Decimal
+    from unittest.mock import patch
+
+    from backend.ocr_engine import OCRResult, OllamaVLMEngine, RapidOCREngine, ZoneOCRRow
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    sample_file = _create_synthetic_sheet(tmp_path / "hybrid_guard.png", num_pairs=1, num_rows=6)
+
+    with TestClient(app) as client:
+        with sample_file.open("rb") as fh:
+            sid = client.post(
+                "/api/sheets/upload",
+                files={"file": ("hybrid_guard.png", fh, "image/png")},
+                data={"customer_name": "GuardTest"},
+            ).json()["id"]
+        # Use 2-digit category "บน" (expected_digits=2)
+        client.post(
+            f"/api/sheets/{sid}/zones",
+            json={
+                "zones": [
+                    {
+                        "label": "Col-2D",
+                        "category": "บน",
+                        "x": 0.08,
+                        "y": 0.13,
+                        "w": 0.84,
+                        "h": 0.78,
+                        "split_ratio": 0.5,
+                    }
+                ]
+            },
+        )
+
+        rapid_by_row = {
+            # Valid 2-digit number (low conf) + valid price; VLM gives wrong 3-digit "318" + "200" -> keep both!
+            0: (OCRResult("45", "45", Decimal("0.60")), OCRResult("100", "100", Decimal("0.90"))),
+            # Good number + non-multiple-of-5 price; VLM gives "99" + "100" -> keep "45", take "100"!
+            1: (OCRResult("45", "45", Decimal("0.92")), OCRResult("106", "106", Decimal("0.90"))),
+            # Wrong 1-digit number + valid price; VLM gives wrong 3-digit "318" + invalid "0" -> keep both!
+            2: (OCRResult("1", "1", Decimal("0.50")), OCRResult("50", "50", Decimal("0.90"))),
+            # Wrong 1-digit number + empty price; VLM gives valid 2-digit "46" + valid "80" -> take both!
+            3: (OCRResult("1", "1", Decimal("0.50")), OCRResult("", "", Decimal("0"))),
+            # Empty number + good price; VLM gives valid 2-digit "72" + "90" -> take "72", keep "30"!
+            4: (OCRResult("", "", Decimal("0")), OCRResult("30", "30", Decimal("0.95"))),
+            # Valid 2-digit number (low conf) + good price; VLM gives valid 2-digit "89" + empty -> take "89", keep "20"!
+            5: (OCRResult("88", "88", Decimal("0.55")), OCRResult("20", "20", Decimal("0.95"))),
+        }
+
+        def fake_rapid_pair(num_path, _price_path, expected_digits=None):
+            assert expected_digits == 2
+            row_idx = int(Path(num_path).name.split("_r")[1].split("_")[0])
+            return rapid_by_row[row_idx]
+
+        vlm_rows = [
+            ZoneOCRRow(0, "318", "200", "318", "200", Decimal("0.90")),
+            ZoneOCRRow(1, "99", "100", "99", "100", Decimal("0.90")),
+            ZoneOCRRow(2, "318", "0", "318", "0", Decimal("0.90")),
+            ZoneOCRRow(3, "46", "80", "46", "80", Decimal("0.90")),
+            ZoneOCRRow(4, "72", "90", "72", "90", Decimal("0.90")),
+            ZoneOCRRow(5, "89", "", "89", "", Decimal("0.90")),
+        ]
+
+        with (
+            patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
+            patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
+            patch.object(RapidOCREngine, "recognize_zone_pair", side_effect=fake_rapid_pair),
+            patch.object(OllamaVLMEngine, "recognize_zone_strip", return_value=vlm_rows),
+        ):
+            res = client.post(f"/api/sheets/{sid}/ocr", json={"engine": "hybrid", "skip_blank": False})
+
+        assert res.status_code == 200
+        entries = res.json()["entries"]
+        assert [(e["verified_number"], e["verified_price"]) for e in entries] == [
+            ("45", 100),
+            ("45", 100),
+            ("1", 50),
+            ("46", 80),
+            ("72", 30),
+            ("89", 20),
+        ]

@@ -117,8 +117,8 @@ def clean_digits(raw_text: str) -> str:
     if not raw_text:
         return ""
     raw_str = str(raw_text).strip()
-    # Real-sheet RapidOCR quirk: cursive serif '1' before '00' misread as M00 / M0o / N00 / etc.
-    if re.fullmatch(r"[MNWHmnwh]0[oO0]", raw_str):
+    # Real-sheet RapidOCR quirk: cursive serif '1' before '00' misread as M00 / M0o / N00 / Lo0 / etc.
+    if re.fullmatch(r"[MNWHLIl|mnwhl][0oO][0oO]", raw_str):
         return "100"
     text = raw_str.translate(_THAI_TO_ARABIC).translate(_LOOKALIKE_DIGITS)
     return re.sub(r"[^0-9]", "", text)
@@ -563,8 +563,8 @@ class OllamaVLMEngine(OCREngine):
             "1 (straight stroke) vs 7 (horizontal top bar / crossbar), "
             "6 (open top hook + bottom loop) vs 8 (two closed loops), "
             "4 vs 9, 3 vs 8, 5 vs 6, and 0 vs 6. "
-            "Price column prior: bet prices are almost always round multiples of 5 or 10 "
-            "(e.g., 10, 20, 40, 50, 60, 100, 120, 200, 300, 400, 500). "
+            "Price column prior: bet prices are almost always round multiples of 5 or 10. "
+            "Read ONLY the actual handwritten ink in the images. Never invent or copy placeholder values. "
             'Return strict JSON only: {"number": "<digits>", "price": "<digits>"}.'
         )
         raw = self._call_generate(
@@ -625,17 +625,16 @@ class OllamaVLMEngine(OCREngine):
             "Read this Thai lottery column-pair strip image: left side is NUMBER, right side is bet PRICE. "
             f"{digit_hint}{row_hint}"
             "Return ONLY digits (0-9) for 'n' and 'p' — never letters or punctuation. "
+            "Read ONLY the actual handwritten ink in the image. Never invent or copy placeholder values. "
             "Disambiguate confusable handwritten digits carefully: "
             "1 (straight stroke) vs 7 (horizontal top bar / crossbar), "
             "6 (open top hook + bottom loop) vs 8 (two closed loops), "
             "4 vs 9, 3 vs 8, 5 vs 6, and 0 vs 6. "
-            "Price column prior: bet prices are almost always round multiples of 5 or 10 "
-            "(e.g., 10, 20, 40, 50, 60, 100, 120, 200, 300, 400, 500). "
-            "Adjacent rows on Thai lottery sheets often contain reversals or permutations of the same digits "
-            "(e.g., 65 followed by 56, or 316 followed by 361/613). "
+            "Price column prior: bet prices are almost always round multiples of 5 or 10. "
+            "Adjacent rows on Thai lottery sheets often contain reversals or permutations of the same digits. "
             "Use neighboring rows as a visual clue when a stroke is ambiguous, but NEVER contradict the actual handwriting. "
             "Output ONLY a compact JSON array in top-to-bottom order with no extra text: "
-            '[{"r":0,"n":"318","p":"200"}]'
+            '[{"r":0,"n":"<digits>","p":"<digits>"}]'
         )
         raw = self._call_generate(
             prompt,

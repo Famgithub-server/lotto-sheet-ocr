@@ -253,6 +253,11 @@ def test_clean_digits_thai_and_ocr_lookalikes() -> None:
     assert clean_digits("N00") == "100"
     assert clean_digits("W0o") == "100"
     assert clean_digits("H00") == "100"
+    assert clean_digits("Lo0") == "100"
+    assert clean_digits("lo0") == "100"
+    assert clean_digits("L00") == "100"
+    assert clean_digits("I0O") == "100"
+    assert clean_digits("|oo") == "100"
     assert clean_digits("") == ""
 
 

@@ -483,18 +483,55 @@ def _execute_sheet_ocr(
                                 continue
                             assigned_local.add(local_idx)
                             orig_r_idx = uncertain_indices[chunk_start + local_idx]
-                            resolved_pairs[orig_r_idx] = (
-                                OCRResult(
+                            orig_num_res, orig_price_res = resolved_pairs[orig_r_idx]
+
+                            # Field-level merge: NEVER clobber a valid RapidOCR number or price.
+                            num_wrong_len = (
+                                expected_digits is not None
+                                and len(orig_num_res.text) != int(expected_digits)
+                            )
+                            num_needs_fallback = (
+                                not orig_num_res.text
+                                or not orig_num_res.text.isdigit()
+                                or num_wrong_len
+                                or orig_num_res.confidence < engine.conf_threshold
+                            )
+                            sr_num_valid = bool(sr.number and sr.number.isdigit())
+                            sr_num_matches_len = (
+                                expected_digits is None
+                                or len(sr.number) == int(expected_digits)
+                            )
+                            if num_needs_fallback and sr_num_valid and (
+                                not orig_num_res.text or sr_num_matches_len
+                            ):
+                                merged_num_res = OCRResult(
                                     text=sr.number,
                                     raw_text=sr.raw_number,
-                                    confidence=sr.confidence if sr.number else Decimal("0"),
-                                ),
-                                OCRResult(
+                                    confidence=sr.confidence,
+                                )
+                            else:
+                                merged_num_res = orig_num_res
+
+                            price_needs_fallback = (
+                                not orig_price_res.text
+                                or not orig_price_res.text.isdigit()
+                                or int(orig_price_res.text) <= 0
+                                or int(orig_price_res.text) % 5 != 0
+                                or orig_price_res.confidence < engine.conf_threshold
+                            )
+                            sr_price_valid = bool(
+                                sr.price and sr.price.isdigit() and int(sr.price) > 0
+                            )
+                            if price_needs_fallback and sr_price_valid:
+                                merged_price_res = OCRResult(
                                     text=sr.price,
                                     raw_text=sr.raw_price,
-                                    confidence=sr.confidence if sr.price else Decimal("0"),
-                                ),
-                            )
+                                    confidence=sr.confidence,
+                                )
+                            else:
+                                merged_price_res = orig_price_res
+
+                            resolved_pairs[orig_r_idx] = (merged_num_res, merged_price_res)
 
                 ollama_fallback_error = (
                     " | ".join(ollama_fallback_errors) if ollama_fallback_errors else None
