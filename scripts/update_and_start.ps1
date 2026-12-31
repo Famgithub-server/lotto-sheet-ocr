@@ -90,8 +90,8 @@ function Invoke-NativePassthrough {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & $Exe @Arguments
-        return $LASTEXITCODE
+        & $Exe @Arguments | Out-Host
+        return [int]$LASTEXITCODE
     } catch {
         Write-Status "ERROR" $_.Exception.Message "Red"
         return 1

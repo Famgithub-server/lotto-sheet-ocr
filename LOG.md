@@ -398,3 +398,15 @@
      - Updated `test_ollama_zone_strip_compact_json_and_hybrid_fallback` to assert `save_zone_strip` default width `360`, `"num_ctx": 1024`, and absence of `"num_gpu"`.
 - **Verification:** `.venv/bin/pytest -v` passed (**26 passed, 0 failed**, `2.63s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` review and GitHub push.
+
+---
+
+## 2026-12-31 — Session 1 (PowerShell `Invoke-NativePassthrough` Pipeline Pollution Fix)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Bug Found & Fixed (`scripts/update_and_start.ps1`):**
+  - Inside `Invoke-NativePassthrough`, `& $Exe @Arguments` emitted stdout lines into the function's output stream, causing callers (`$pullCode`, `$venvCode`, `$pipUpgradeCode`, `$pipInstallCode`, `$serverCode`) to receive an array `@("line1", ..., $LASTEXITCODE)` instead of `[int]$LASTEXITCODE`. That made `if ($pullCode -eq 0)` evaluate `FALSE` and `if ($pipInstallCode -ne 0)` evaluate `TRUE` even on successful `git pull` / `pip install` runs.
+  - Piped stdout to `Out-Host` (`& $Exe @Arguments | Out-Host`) and returned `[int]$LASTEXITCODE`.
+- **Audit of Other Helpers:** Reviewed all remaining functions in `scripts/update_and_start.ps1` (`Write-Status`, `Refresh-EnvironmentPath`, `Invoke-NativeQuiet`, `Test-WingetAvailable`, `Test-TcpConnectivity`, `Find-GitExe`, `Test-PythonCandidate`, `Find-PythonInvocation`, `Find-OllamaExe`) and `scripts/wake_desktop.ps1` (`Show-ThaiAlert`, `Test-ServerHealth`, `Test-DesktopPing`, `Start-RemoteServerTask`) — no other pipeline-pollution issues found.
+- **Verification:** `.venv/bin/pytest -v` passed (**26 passed, 0 failed**, `2.53s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.
