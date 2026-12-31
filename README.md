@@ -6,25 +6,22 @@
 
 ## Quick Start (Windows Desktop PC — Server Host)
 
-1. Install **Python 3.11 or 3.12** on the Desktop PC (recommended for smooth `rapidocr-onnxruntime` wheels on Windows).
-2. Open PowerShell or Command Prompt in this folder and set up the virtual environment:
-   ```cmd
-   python -m venv .venv
-   .venv\Scripts\activate
-   pip install -r requirements.txt
-   ```
-3. *(Optional, for messy handwriting on GTX 1650 4 GB VRAM)* Install [Ollama for Windows](https://ollama.com/) and pull the 3B vision model (~2.4 GB VRAM):
-   ```cmd
-   ollama pull qwen2.5vl:3b
-   ```
-4. Allow LAN traffic through Windows Firewall (run once as Administrator):
+1. Double-click **`scripts\start_server.bat`**. On first launch (and every startup), it automatically runs `scripts\update_and_start.ps1` to:
+   - Check and auto-install missing **Git** and **Python 3.12** (prefers `3.11`/`3.12`) via Windows `winget`.
+   - Safely check GitHub (`origin/main`) for updates using a quick 2-second connectivity check — **100% offline-safe** (if there is no internet or GitHub is unreachable, it skips immediately and starts locally; if you have uncommitted local changes, it warns and never overwrites them).
+   - Create `.venv`, verify core packages (`fastapi`, `uvicorn`, `cv2`, `openpyxl`, `rapidocr_onnxruntime`), and install/sync `requirements.txt` whenever the file's SHA256 hash changes or any core module is missing.
+   - Launch the FastAPI server and print the **Local URL**, **Notebook URL** (e.g., `http://192.168.1.50:8000`), **API Docs URL**, and **Inbox Folder** (`data\inbox\`).
+2. *(One-time, as Administrator)* Allow LAN traffic through Windows Firewall:
    ```cmd
    scripts\setup_firewall.bat
    ```
-5. Start the server:
-   - Double-click `scripts\start_server.bat`
-   - Note the printed **Notebook URL** (e.g., `http://192.168.1.50:8000`) and **Inbox Folder** (`data\inbox\`).
-6. *(Optional)* Configure your printer/scanner software to save scanned sheets (300 DPI JPG/PNG) directly into `data\inbox\` for automatic import.
+3. *(Optional, for messy handwriting on GTX 1650 4 GB VRAM)* Double-click **`scripts\install_ollama_gpu.bat`** to auto-install [Ollama for Windows](https://ollama.com/) via `winget` and pull `qwen2.5vl:3b` (~2.4 GB VRAM).
+4. *(Optional)* Configure your printer/scanner software to save scanned sheets (300 DPI JPG/PNG) directly into `data\inbox\` for automatic import.
+
+### Launcher Options (`scripts\start_server.bat` / `scripts\update_and_start.ps1`)
+- `-SkipUpdate` — skip checking GitHub (`origin/main`) for updates.
+- `-CheckOnly` — run prerequisite, update, and `.venv` dependency checks without starting the server.
+- `-InstallOllama` — install Ollama via `winget` (if missing) and pull `qwen2.5vl:3b`.
 
 ---
 

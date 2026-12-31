@@ -148,3 +148,20 @@
   1. **`frontend/canvas_zones.js` (`_snapToGrid`, `_handlePointerMove`, `_handlePointerUp`, `_drawZone`):** Fixed multi-row `GRID_SNAP` dragging by snapping horizontally to the `column_pairs` entry containing `startX` (falling back to nearest center to `startX`), snapping vertically from the last `y_lines` entry `<= min(startY, curY)` to the first `y_lines` entry `>= max(startY, curY)`, preserving and auto-populating `row_count_hint = endRowIdx - startRowIdx` on the created zone (previously hardcoded to `null`), and displaying the spanned row count on the live drag badge.
   2. **`frontend/index.html`:** Added `?v=2` cache-busting query strings to `/static/styles.css?v=2`, `/static/canvas_zones.js?v=2`, and `/static/app.js?v=2`.
   3. **`frontend/styles.css`:** Added `scrollbar-width: none` and `::-webkit-scrollbar { display: none; }` on `.tabbar` (keeping `overflow-y: hidden`), explicit `box-sizing: border-box; min-width: 0; width: 100%; max-width: 100%;` on `.restricted-form input/select`, and `min-width: 0` on `.settings-col .card` to guarantee clean fit at `1280x800`.
+
+---
+
+## 2026-12-31 — Session 1 (Turnkey Windows Auto-Bootstrap & Offline-Safe Auto-Updater)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Delivered:**
+  1. **`scripts/update_and_start.ps1` (PowerShell 5.1+ compatible):** Added turnkey launcher supporting `-SkipUpdate`, `-CheckOnly`, and `-InstallOllama` switches:
+     - **Phase A (Prerequisites):** Detects Git (`PATH` + standard install paths) and Python (`3.12`/`3.11` preferred via `py` / `PATH` / standard install paths, fallback `3.10+`); auto-installs missing `Git.Git` and `Python.Python.3.12` via `winget` and refreshes `$env:Path` from Registry (`Machine` + `User`).
+     - **Phase B (Offline-Safe Auto-Update):** Tests TCP reachability to `github.com:443` with a 2-second timeout before running `git fetch origin main --quiet` (with `GIT_TERMINAL_PROMPT=0` and low-speed timeouts). Fast-forward pulls only when behind `origin/main` with a clean working tree; warns and skips if local uncommitted edits exist or GitHub is unreachable.
+     - **Phase C (`.venv` & Dependency Sync):** Creates `.venv` if missing, checks SHA256 of `requirements.txt` against `.venv\.requirements.sha256`, and runs an import probe for `fastapi`, `uvicorn`, `cv2`, `openpyxl`, and `rapidocr_onnxruntime`. Upgrades `pip`, installs `-r requirements.txt`, and updates the hash file only when needed.
+     - **Phase D (Optional Ollama GPU Setup):** With `-InstallOllama`, installs `Ollama.Ollama` via `winget` if missing, ensures the local Ollama service responds on port `11434`, and pulls `qwen2.5vl:3b` (for GTX 1650 4 GB VRAM).
+     - **Phase E (Server Launch):** Prints Local URL, Notebook LAN URL (`get_local_lan_ip()`), API Docs URL, and Inbox path, then runs `.venv\Scripts\python.exe -m uvicorn backend.app:app --host 0.0.0.0 --port 8000` (unless `-CheckOnly`).
+  2. **`scripts/start_server.bat`:** Simplified to a 1-click wrapper calling `update_and_start.ps1 %*` with error pause.
+  3. **`scripts/install_ollama_gpu.bat`:** Added 1-click optional helper invoking `update_and_start.ps1 -InstallOllama -SkipUpdate -CheckOnly`.
+  4. **`README.md`:** Updated Windows Desktop Quick Start to document the 1-click turnkey bootstrap/auto-update flow, offline-safe behavior, launcher switches, and optional Ollama helper.
+- **Verification:** Checked PowerShell 5.1 syntax/compatibility rules (no PS 7+ operators, no `Join-Path` 3-arg calls, safe native stderr handling, ASCII-only output) and ran `.venv/bin/pytest -v`.
