@@ -279,19 +279,34 @@ def _run_rapid_rows_parallel(
     on_row_done: Callable[[int], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> list[tuple[OCRResult, OCRResult]]:
-    """Run RapidOCR ``recognize_zone_pair`` across a bounded CPU thread pool preserving row order."""
+    """Run RapidOCR ``recognize_zone_pair`` across a bounded CPU thread pool preserving row order.
+
+    Passes in-memory ``number_img``/``price_img`` numpy arrays directly when present
+    to avoid redundant disk reads.
+    """
     if not sliced_rows:
         return []
-    max_workers = min(4, os.cpu_count() or 2)
+
+    def _pair_inputs(row: dict[str, Any]) -> tuple[Any, Any]:
+        num_src = row.get("number_img")
+        if num_src is None:
+            num_src = row["number_crop_path"]
+        price_src = row.get("price_img")
+        if price_src is None:
+            price_src = row["price_crop_path"]
+        return num_src, price_src
+
+    max_workers = min(6, os.cpu_count() or 4)
     if max_workers <= 1 or len(sliced_rows) <= 1:
         seq_results: list[tuple[OCRResult, OCRResult]] = []
         for row in sliced_rows:
             if cancel_check is not None and cancel_check():
                 raise _OCRCancelledError()
+            num_src, price_src = _pair_inputs(row)
             seq_results.append(
                 rapid_engine.recognize_zone_pair(
-                    row["number_crop_path"],
-                    row["price_crop_path"],
+                    num_src,
+                    price_src,
                     expected_digits=expected_digits,
                 )
             )
@@ -300,9 +315,10 @@ def _run_rapid_rows_parallel(
         return seq_results
 
     def _worker(row: dict[str, Any]) -> tuple[OCRResult, OCRResult]:
+        num_src, price_src = _pair_inputs(row)
         return rapid_engine.recognize_zone_pair(
-            row["number_crop_path"],
-            row["price_crop_path"],
+            num_src,
+            price_src,
             expected_digits=expected_digits,
         )
 
@@ -377,239 +393,331 @@ def _execute_sheet_ocr(
     total_zones = len(zone_slices)
     total_rows = sum(len(rows) for _, rows in zone_slices)
     done_rows = 0
+    sheet_t0 = time.perf_counter()
 
     new_entries: list[dict[str, Any]] = []
     zone_logs: list[dict[str, Any]] = []
 
     try:
-        for z_idx, (z, sliced_rows) in enumerate(zone_slices):
-            if cancel_check is not None and cancel_check():
-                raise _OCRCancelledError()
+        if engine.name == "hybrid" and isinstance(engine, HybridLocalOCREngine):
+            # Global Sheet-Wide Mini-Strip Batching:
+            # Stage 1: Fast multi-core in-memory RapidOCR across ALL zones (progress 0% -> 60%)
+            zone_expected_digits: list[int | None] = []
+            zone_resolved_pairs: list[list[tuple[OCRResult, OCRResult]]] = []
+            zone_fallback_errors: list[list[str]] = [[] for _ in zone_slices]
+            uncertain_by_digits: dict[int | None, list[tuple[int, int]]] = {}
 
-            z_label = z.get("label") or z.get("category") or f"โซน {z_idx + 1}"
-            _, cfg = resolve_category_rule(z["category"], rules_map)
-            expected_digits = int(cfg["digits"]) if cfg and cfg.get("digits") else None
-            zone_raw_rows: list[dict[str, Any]] = []
+            for z_idx, (z, sliced_rows) in enumerate(zone_slices):
+                if cancel_check is not None and cancel_check():
+                    raise _OCRCancelledError()
+
+                z_label = z.get("label") or z.get("category") or f"โซน {z_idx + 1}"
+                _, cfg = resolve_category_rule(z["category"], rules_map)
+                expected_digits = int(cfg["digits"]) if cfg and cfg.get("digits") else None
+                zone_expected_digits.append(expected_digits)
+
+                if progress_cb is not None:
+                    stage1_done = int(round(done_rows * 0.6))
+                    progress_cb(z_idx, total_zones, z_label, stage1_done, total_rows)
+
+                zone_t0 = time.perf_counter()
+                if sliced_rows:
+                    rapid_pairs = _run_rapid_rows_parallel(
+                        engine.rapid,
+                        sliced_rows,
+                        expected_digits=expected_digits,
+                        cancel_check=cancel_check,
+                    )
+                    for r_idx, (num_res, price_res) in enumerate(rapid_pairs):
+                        if engine.needs_vlm_fallback(
+                            num_res, price_res, expected_digits=expected_digits
+                        ):
+                            uncertain_by_digits.setdefault(expected_digits, []).append(
+                                (z_idx, r_idx)
+                            )
+                    zone_resolved_pairs.append(list(rapid_pairs))
+                    done_rows += len(sliced_rows)
+                else:
+                    zone_resolved_pairs.append([])
+
+                zone_elapsed = time.perf_counter() - zone_t0
+                zone_num = int(z["zone_order"]) + 1 if z.get("zone_order") is not None else z_idx + 1
+                print(
+                    f"[OCR] Sheet #{sheet_id} Zone {zone_num} ({len(sliced_rows)} rows) "
+                    f"via {engine.name} (RapidOCR): {zone_elapsed:.2f}s",
+                    flush=True,
+                )
+                if progress_cb is not None:
+                    stage1_done = int(round(done_rows * 0.6))
+                    progress_cb(z_idx + 1, total_zones, z_label, stage1_done, total_rows)
+
+            # Stage 2: Global Uncertain Pool — group by expected_digits, chunk into <= 6-row mini-strips
+            global_chunks: list[tuple[int | None, int, list[tuple[int, int]]]] = []
+            for exp_d, items in uncertain_by_digits.items():
+                for chunk_idx, chunk_start in enumerate(
+                    range(0, len(items), HYBRID_MINI_STRIP_MAX_ROWS)
+                ):
+                    global_chunks.append(
+                        (
+                            exp_d,
+                            chunk_idx,
+                            items[chunk_start : chunk_start + HYBRID_MINI_STRIP_MAX_ROWS],
+                        )
+                    )
+
+            total_chunks = len(global_chunks)
+            if total_chunks > 0:
+                zone_crops_dir = config.CROPS_DIR / f"sheet_{sheet_id}"
+                for c_pos, (exp_d, chunk_idx, chunk) in enumerate(global_chunks):
+                    if cancel_check is not None and cancel_check():
+                        raise _OCRCancelledError()
+
+                    crop_pairs: list[tuple[Any, Any]] = []
+                    for cz_idx, cr_idx in chunk:
+                        crow = zone_slices[cz_idx][1][cr_idx]
+                        num_src = crow.get("number_img")
+                        if num_src is None:
+                            num_src = crow["number_crop_path"]
+                        price_src = crow.get("price_img")
+                        if price_src is None:
+                            price_src = crow["price_crop_path"]
+                        crop_pairs.append((num_src, price_src))
+
+                    digits_tag = "price" if exp_d is None else str(exp_d)
+                    mini_strip_path = zone_crops_dir / f"global_mini_d{digits_tag}_{chunk_idx}.jpg"
+                    save_uncertain_mini_strip(
+                        crop_pairs,
+                        mini_strip_path,
+                        max_width=280,
+                        row_height=44,
+                    )
+                    mini_num_predict = min(220, max(96, len(chunk) * 32))
+                    chunk_t0 = time.perf_counter()
+                    try:
+                        chunk_rows = engine.ollama.recognize_zone_strip(
+                            mini_strip_path,
+                            expected_rows=len(chunk),
+                            expected_digits=exp_d,
+                            num_predict=mini_num_predict,
+                        )
+                    except Exception as exc:
+                        err_msg = str(exc)
+                        for cz_idx in {cz for cz, _ in chunk}:
+                            zone_fallback_errors[cz_idx].append(err_msg)
+                        chunk_rows = []
+
+                    chunk_elapsed = time.perf_counter() - chunk_t0
+                    print(
+                        f"[OCR] Sheet #{sheet_id} Hybrid Global Mini-Strip "
+                        f"({c_pos + 1}/{total_chunks}, {len(chunk)} rows, digits={digits_tag}): "
+                        f"{chunk_elapsed:.2f}s",
+                        flush=True,
+                    )
+
+                    # Map chunk output index back to exact (z_idx, r_idx) (prefer sr.row_index if valid)
+                    assigned_local: set[int] = set()
+                    for pos, sr in enumerate(chunk_rows):
+                        local_idx: int | None = None
+                        if (
+                            isinstance(sr.row_index, int)
+                            and 0 <= sr.row_index < len(chunk)
+                            and sr.row_index not in assigned_local
+                        ):
+                            local_idx = sr.row_index
+                        elif 0 <= pos < len(chunk) and pos not in assigned_local:
+                            local_idx = pos
+                        if local_idx is None:
+                            continue
+                        assigned_local.add(local_idx)
+                        orig_z_idx, orig_r_idx = chunk[local_idx]
+                        orig_num_res, orig_price_res = zone_resolved_pairs[orig_z_idx][orig_r_idx]
+
+                        # Field-level merge: NEVER clobber a valid RapidOCR number or price.
+                        num_wrong_len = (
+                            exp_d is not None and len(orig_num_res.text) != int(exp_d)
+                        )
+                        num_needs_fallback = (
+                            not orig_num_res.text
+                            or not orig_num_res.text.isdigit()
+                            or num_wrong_len
+                            or orig_num_res.confidence < engine.conf_threshold
+                        )
+                        sr_num_valid = bool(sr.number and sr.number.isdigit())
+                        sr_num_matches_len = (
+                            exp_d is None or len(sr.number) == int(exp_d)
+                        )
+                        if num_needs_fallback and sr_num_valid and (
+                            not orig_num_res.text or sr_num_matches_len
+                        ):
+                            merged_num_res = OCRResult(
+                                text=sr.number,
+                                raw_text=sr.raw_number,
+                                confidence=sr.confidence,
+                            )
+                        else:
+                            merged_num_res = orig_num_res
+
+                        price_needs_fallback = (
+                            not orig_price_res.text
+                            or not orig_price_res.text.isdigit()
+                            or int(orig_price_res.text) <= 0
+                            or int(orig_price_res.text) % 5 != 0
+                            or orig_price_res.confidence < engine.conf_threshold
+                        )
+                        sr_price_valid = bool(
+                            sr.price and sr.price.isdigit() and int(sr.price) > 0
+                        )
+                        if price_needs_fallback and sr_price_valid:
+                            merged_price_res = OCRResult(
+                                text=sr.price,
+                                raw_text=sr.raw_price,
+                                confidence=sr.confidence,
+                            )
+                        else:
+                            merged_price_res = orig_price_res
+
+                        zone_resolved_pairs[orig_z_idx][orig_r_idx] = (
+                            merged_num_res,
+                            merged_price_res,
+                        )
+
+                    if progress_cb is not None:
+                        stage2_done = int(
+                            round(total_rows * (0.6 + 0.4 * ((c_pos + 1) / total_chunks)))
+                        )
+                        progress_cb(
+                            total_zones,
+                            total_zones,
+                            f"Ollama VLM ({c_pos + 1}/{total_chunks})",
+                            stage2_done,
+                            total_rows,
+                        )
+
+            for z_idx, (z, sliced_rows) in enumerate(zone_slices):
+                zone_raw_rows: list[dict[str, Any]] = []
+                for row, (num_res, price_res) in zip(sliced_rows, zone_resolved_pairs[z_idx]):
+                    entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
+                    new_entries.append(entry_dict)
+                    zone_raw_rows.append(raw_row)
+                zone_log_entry: dict[str, Any] = {
+                    "zone_id": z["id"],
+                    "category": z["category"],
+                    "rows": zone_raw_rows,
+                }
+                if sliced_rows and zone_fallback_errors[z_idx]:
+                    zone_log_entry["ollama_fallback_error"] = " | ".join(
+                        zone_fallback_errors[z_idx]
+                    )
+                zone_logs.append(zone_log_entry)
 
             if progress_cb is not None:
-                progress_cb(z_idx, total_zones, z_label, done_rows, total_rows)
-
-            zone_t0 = time.perf_counter()
-            if engine.name == "ollama" and sliced_rows:
-                # 10x-15x faster: one compact zone-strip VLM call per column pair
-                strip_path = config.CROPS_DIR / f"sheet_{sheet_id}" / f"zone_{z['id']}_strip.jpg"
-                save_zone_strip(img_path, z, strip_path)
-                strip_rows = engine.recognize_zone_strip(
-                    strip_path,
-                    expected_rows=len(sliced_rows),
-                    expected_digits=expected_digits,
+                last_label = (
+                    (zone_slices[-1][0].get("label") or zone_slices[-1][0].get("category") or "")
+                    if zone_slices
+                    else ""
                 )
-                for r_idx, row in enumerate(sliced_rows):
-                    if r_idx < len(strip_rows):
-                        sr = strip_rows[r_idx]
-                        num_res = OCRResult(
-                            text=sr.number,
-                            raw_text=sr.raw_number,
-                            confidence=sr.confidence if sr.number else Decimal("0"),
-                        )
-                        price_res = OCRResult(
-                            text=sr.price,
-                            raw_text=sr.raw_price,
-                            confidence=sr.confidence if sr.price else Decimal("0"),
-                        )
-                    else:
-                        num_res = OCRResult(text="", raw_text="", confidence=Decimal("0"))
-                        price_res = OCRResult(text="", raw_text="", confidence=Decimal("0"))
-                    entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
-                    new_entries.append(entry_dict)
-                    zone_raw_rows.append(raw_row)
-                    done_rows += 1
-            elif engine.name == "hybrid" and isinstance(engine, HybridLocalOCREngine) and sliced_rows:
-                # Step 1: Fast parallel RapidOCR pass across CPU cores preserving exact row order
-                rapid_pairs = _run_rapid_rows_parallel(
-                    engine.rapid,
-                    sliced_rows,
-                    expected_digits=expected_digits,
-                    cancel_check=cancel_check,
-                )
+                progress_cb(total_zones, total_zones, last_label, total_rows, total_rows)
+        else:
+            for z_idx, (z, sliced_rows) in enumerate(zone_slices):
+                if cancel_check is not None and cancel_check():
+                    raise _OCRCancelledError()
 
-                # Step 2: Collect sorted uncertain row indices failing RapidOCR quality gates
-                uncertain_indices: list[int] = [
-                    r_idx
-                    for r_idx, (num_res, price_res) in enumerate(rapid_pairs)
-                    if engine.needs_vlm_fallback(
-                        num_res, price_res, expected_digits=expected_digits
-                    )
-                ]
+                z_label = z.get("label") or z.get("category") or f"โซน {z_idx + 1}"
+                _, cfg = resolve_category_rule(z["category"], rules_map)
+                expected_digits = int(cfg["digits"]) if cfg and cfg.get("digits") else None
+                zone_raw_rows = []
 
-                # Step 3: Chunk ONLY uncertain rows into tiny mini-strips (<= 6 rows each) for ultra-fast VLM fallback
-                resolved_pairs: list[tuple[OCRResult, OCRResult]] = list(rapid_pairs)
-                ollama_fallback_errors: list[str] = []
-                if uncertain_indices:
-                    zone_crops_dir = config.CROPS_DIR / f"sheet_{sheet_id}"
-                    for chunk_idx, chunk_start in enumerate(
-                        range(0, len(uncertain_indices), HYBRID_MINI_STRIP_MAX_ROWS)
-                    ):
-                        if cancel_check is not None and cancel_check():
-                            raise _OCRCancelledError()
-                        chunk = uncertain_indices[
-                            chunk_start : chunk_start + HYBRID_MINI_STRIP_MAX_ROWS
-                        ]
-                        crop_pairs = [
-                            (
-                                sliced_rows[r_idx]["number_crop_path"],
-                                sliced_rows[r_idx]["price_crop_path"],
-                            )
-                            for r_idx in chunk
-                        ]
-                        mini_strip_path = (
-                            zone_crops_dir / f"zone_{z['id']}_mini_{chunk_idx}.jpg"
-                        )
-                        save_uncertain_mini_strip(
-                            crop_pairs,
-                            mini_strip_path,
-                            max_width=280,
-                            row_height=44,
-                        )
-                        mini_num_predict = min(220, max(96, len(chunk) * 32))
-                        try:
-                            chunk_rows = engine.ollama.recognize_zone_strip(
-                                mini_strip_path,
-                                expected_rows=len(chunk),
-                                expected_digits=expected_digits,
-                                num_predict=mini_num_predict,
-                            )
-                        except Exception as exc:
-                            ollama_fallback_errors.append(str(exc))
-                            continue
+                if progress_cb is not None:
+                    progress_cb(z_idx, total_zones, z_label, done_rows, total_rows)
 
-                        # Map chunk output index back to exact original row index (prefer sr.row_index if valid)
-                        assigned_local: set[int] = set()
-                        for pos, sr in enumerate(chunk_rows):
-                            local_idx: int | None = None
-                            if (
-                                isinstance(sr.row_index, int)
-                                and 0 <= sr.row_index < len(chunk)
-                                and sr.row_index not in assigned_local
-                            ):
-                                local_idx = sr.row_index
-                            elif 0 <= pos < len(chunk) and pos not in assigned_local:
-                                local_idx = pos
-                            if local_idx is None:
-                                continue
-                            assigned_local.add(local_idx)
-                            orig_r_idx = uncertain_indices[chunk_start + local_idx]
-                            orig_num_res, orig_price_res = resolved_pairs[orig_r_idx]
-
-                            # Field-level merge: NEVER clobber a valid RapidOCR number or price.
-                            num_wrong_len = (
-                                expected_digits is not None
-                                and len(orig_num_res.text) != int(expected_digits)
-                            )
-                            num_needs_fallback = (
-                                not orig_num_res.text
-                                or not orig_num_res.text.isdigit()
-                                or num_wrong_len
-                                or orig_num_res.confidence < engine.conf_threshold
-                            )
-                            sr_num_valid = bool(sr.number and sr.number.isdigit())
-                            sr_num_matches_len = (
-                                expected_digits is None
-                                or len(sr.number) == int(expected_digits)
-                            )
-                            if num_needs_fallback and sr_num_valid and (
-                                not orig_num_res.text or sr_num_matches_len
-                            ):
-                                merged_num_res = OCRResult(
-                                    text=sr.number,
-                                    raw_text=sr.raw_number,
-                                    confidence=sr.confidence,
-                                )
-                            else:
-                                merged_num_res = orig_num_res
-
-                            price_needs_fallback = (
-                                not orig_price_res.text
-                                or not orig_price_res.text.isdigit()
-                                or int(orig_price_res.text) <= 0
-                                or int(orig_price_res.text) % 5 != 0
-                                or orig_price_res.confidence < engine.conf_threshold
-                            )
-                            sr_price_valid = bool(
-                                sr.price and sr.price.isdigit() and int(sr.price) > 0
-                            )
-                            if price_needs_fallback and sr_price_valid:
-                                merged_price_res = OCRResult(
-                                    text=sr.price,
-                                    raw_text=sr.raw_price,
-                                    confidence=sr.confidence,
-                                )
-                            else:
-                                merged_price_res = orig_price_res
-
-                            resolved_pairs[orig_r_idx] = (merged_num_res, merged_price_res)
-
-                ollama_fallback_error = (
-                    " | ".join(ollama_fallback_errors) if ollama_fallback_errors else None
-                )
-
-                for row, (num_res, price_res) in zip(sliced_rows, resolved_pairs):
-                    entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
-                    new_entries.append(entry_dict)
-                    zone_raw_rows.append(raw_row)
-                    done_rows += 1
-            elif engine.name == "rapidocr" and sliced_rows:
-                def _on_row_done(n: int) -> None:
-                    nonlocal done_rows
-                    done_rows += n
-                    if progress_cb is not None and (done_rows % 5 == 0 or done_rows == total_rows):
-                        progress_cb(z_idx, total_zones, z_label, done_rows, total_rows)
-
-                rapid_pairs = _run_rapid_rows_parallel(
-                    engine,
-                    sliced_rows,
-                    expected_digits=expected_digits,
-                    on_row_done=_on_row_done,
-                    cancel_check=cancel_check,
-                )
-                for row, (num_res, price_res) in zip(sliced_rows, rapid_pairs):
-                    entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
-                    new_entries.append(entry_dict)
-                    zone_raw_rows.append(raw_row)
-            else:
-                for row in sliced_rows:
-                    num_res, price_res = engine.recognize_zone_pair(
-                        row["number_crop_path"],
-                        row["price_crop_path"],
+                zone_t0 = time.perf_counter()
+                if engine.name == "ollama" and sliced_rows:
+                    # 10x-15x faster: one compact zone-strip VLM call per column pair
+                    strip_path = config.CROPS_DIR / f"sheet_{sheet_id}" / f"zone_{z['id']}_strip.jpg"
+                    save_zone_strip(img_path, z, strip_path)
+                    strip_rows = engine.recognize_zone_strip(
+                        strip_path,
+                        expected_rows=len(sliced_rows),
                         expected_digits=expected_digits,
                     )
-                    entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
-                    new_entries.append(entry_dict)
-                    zone_raw_rows.append(raw_row)
-                    done_rows += 1
-                    if progress_cb is not None and (done_rows % 5 == 0 or done_rows == total_rows):
-                        progress_cb(z_idx, total_zones, z_label, done_rows, total_rows)
+                    for r_idx, row in enumerate(sliced_rows):
+                        if r_idx < len(strip_rows):
+                            sr = strip_rows[r_idx]
+                            num_res = OCRResult(
+                                text=sr.number,
+                                raw_text=sr.raw_number,
+                                confidence=sr.confidence if sr.number else Decimal("0"),
+                            )
+                            price_res = OCRResult(
+                                text=sr.price,
+                                raw_text=sr.raw_price,
+                                confidence=sr.confidence if sr.price else Decimal("0"),
+                            )
+                        else:
+                            num_res = OCRResult(text="", raw_text="", confidence=Decimal("0"))
+                            price_res = OCRResult(text="", raw_text="", confidence=Decimal("0"))
+                        entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
+                        new_entries.append(entry_dict)
+                        zone_raw_rows.append(raw_row)
+                        done_rows += 1
+                elif engine.name == "rapidocr" and sliced_rows:
+                    def _on_row_done(n: int) -> None:
+                        nonlocal done_rows
+                        done_rows += n
+                        if progress_cb is not None and (done_rows % 5 == 0 or done_rows == total_rows):
+                            progress_cb(z_idx, total_zones, z_label, done_rows, total_rows)
 
-            zone_elapsed = time.perf_counter() - zone_t0
-            zone_num = int(z["zone_order"]) + 1 if z.get("zone_order") is not None else z_idx + 1
-            print(
-                f"[OCR] Sheet #{sheet_id} Zone {zone_num} ({len(sliced_rows)} rows) "
-                f"via {engine.name}: {zone_elapsed:.2f}s",
-                flush=True,
-            )
+                    rapid_pairs = _run_rapid_rows_parallel(
+                        engine,
+                        sliced_rows,
+                        expected_digits=expected_digits,
+                        on_row_done=_on_row_done,
+                        cancel_check=cancel_check,
+                    )
+                    for row, (num_res, price_res) in zip(sliced_rows, rapid_pairs):
+                        entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
+                        new_entries.append(entry_dict)
+                        zone_raw_rows.append(raw_row)
+                else:
+                    for row in sliced_rows:
+                        num_res, price_res = engine.recognize_zone_pair(
+                            row["number_crop_path"],
+                            row["price_crop_path"],
+                            expected_digits=expected_digits,
+                        )
+                        entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
+                        new_entries.append(entry_dict)
+                        zone_raw_rows.append(raw_row)
+                        done_rows += 1
+                        if progress_cb is not None and (done_rows % 5 == 0 or done_rows == total_rows):
+                            progress_cb(z_idx, total_zones, z_label, done_rows, total_rows)
 
-            zone_log_entry: dict[str, Any] = {
-                "zone_id": z["id"],
-                "category": z["category"],
-                "rows": zone_raw_rows,
-            }
-            if engine.name == "hybrid" and isinstance(engine, HybridLocalOCREngine) and sliced_rows and ollama_fallback_error:
-                zone_log_entry["ollama_fallback_error"] = ollama_fallback_error
-            zone_logs.append(zone_log_entry)
-            if progress_cb is not None:
-                progress_cb(z_idx + 1, total_zones, z_label, done_rows, total_rows)
+                zone_elapsed = time.perf_counter() - zone_t0
+                zone_num = int(z["zone_order"]) + 1 if z.get("zone_order") is not None else z_idx + 1
+                print(
+                    f"[OCR] Sheet #{sheet_id} Zone {zone_num} ({len(sliced_rows)} rows) "
+                    f"via {engine.name}: {zone_elapsed:.2f}s",
+                    flush=True,
+                )
+
+                zone_logs.append(
+                    {
+                        "zone_id": z["id"],
+                        "category": z["category"],
+                        "rows": zone_raw_rows,
+                    }
+                )
+                if progress_cb is not None:
+                    progress_cb(z_idx + 1, total_zones, z_label, done_rows, total_rows)
     except OCREngineUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    sheet_elapsed = time.perf_counter() - sheet_t0
+    print(
+        f"[OCR] Sheet #{sheet_id} complete via {engine.name}: "
+        f"{total_rows} rows in {sheet_elapsed:.2f}s",
+        flush=True,
+    )
 
     if only_zone_id is not None:
         saved_entries = db.replace_zone_entries(sheet_id, only_zone_id, new_entries)

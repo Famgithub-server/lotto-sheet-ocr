@@ -158,9 +158,9 @@ def _suppress_edge_grid_lines(img: np.ndarray, edge_ratio: float = 0.06) -> np.n
     return cleaned
 
 
-def _prepare_cell_for_rapidocr(image_path: str | Path) -> np.ndarray:
+def _prepare_cell_for_rapidocr(image_or_path: str | Path | np.ndarray) -> np.ndarray:
     """Trim/suppress grid borders, boost contrast with CLAHE, upscale small crops, and pad white."""
-    img = read_image(image_path)
+    img = image_or_path if isinstance(image_or_path, np.ndarray) else read_image(image_or_path)
     if img.ndim == 2:
         img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     h, w = img.shape[:2]
@@ -186,9 +186,11 @@ def _prepare_cell_for_rapidocr(image_path: str | Path) -> np.ndarray:
     return cv2.copyMakeBorder(cropped, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=(255, 255, 255))
 
 
-def _prepare_tight_ink_for_rec(image_path: str | Path, target_height: int = 48) -> np.ndarray | None:
+def _prepare_tight_ink_for_rec(
+    image_or_path: str | Path | np.ndarray, target_height: int = 48
+) -> np.ndarray | None:
     """Tightly crop dark ink (after grid-border suppression) and resize to PP-OCRv4 rec height (48px)."""
-    img = read_image(image_path)
+    img = image_or_path if isinstance(image_or_path, np.ndarray) else read_image(image_or_path)
     if img.ndim == 2:
         img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     h, w = img.shape[:2]
@@ -361,9 +363,16 @@ class RapidOCREngine(OCREngine):
                 raise OCREngineUnavailableError(self._init_error) from None
             try:
                 try:
-                    self._engine = RapidOCR(use_cls=False)
+                    self._engine = RapidOCR(
+                        use_cls=False,
+                        intra_op_num_threads=1,
+                        inter_op_num_threads=1,
+                    )
                 except (TypeError, ValueError):
-                    self._engine = RapidOCR()
+                    try:
+                        self._engine = RapidOCR(use_cls=False)
+                    except (TypeError, ValueError):
+                        self._engine = RapidOCR()
             except Exception as exc:  # pragma: no cover - runtime hardware specific
                 self._init_error = f"Failed to initialize RapidOCR ONNX runtime: {exc}"
                 raise OCREngineUnavailableError(self._init_error) from exc
@@ -381,14 +390,14 @@ class RapidOCREngine(OCREngine):
 
     def recognize_digits(
         self,
-        image_path: str | Path,
+        image_or_path: str | Path | np.ndarray,
         expected_digits: int | None = None,
     ) -> OCRResult:
         engine = self._ensure_loaded()
         primary = OCRResult(text="", raw_text="", confidence=Decimal("0"))
 
         # Fast primary path: tight-ink crop + rec-only (skips slow DBNet det & cls).
-        tight_img = _prepare_tight_ink_for_rec(image_path, target_height=48)
+        tight_img = _prepare_tight_ink_for_rec(image_or_path, target_height=48)
         if tight_img is not None:
             try:
                 rec_out, _ = engine(tight_img, use_det=False, use_cls=False, use_rec=True)
@@ -399,14 +408,14 @@ class RapidOCREngine(OCREngine):
         needs_fallback = (
             not primary.text
             or primary.text in ("0", "00")
-            or primary.confidence < Decimal("0.70")
+            or primary.confidence < Decimal("0.55")
             or (expected_digits is not None and len(primary.text) != int(expected_digits))
         )
         if not needs_fallback:
             return primary
 
         # Fallback path: det+rec (never cls) for ambiguous/low-conf/wrong-length reads.
-        img = _prepare_cell_for_rapidocr(image_path)
+        img = _prepare_cell_for_rapidocr(image_or_path)
         try:
             try:
                 det_out, _ = engine(img, use_det=True, use_cls=False, use_rec=True)
@@ -420,13 +429,13 @@ class RapidOCREngine(OCREngine):
 
     def recognize_zone_pair(
         self,
-        number_crop_path: str | Path,
-        price_crop_path: str | Path,
+        number_img_or_path: str | Path | np.ndarray,
+        price_img_or_path: str | Path | np.ndarray,
         expected_digits: int | None = None,
     ) -> tuple[OCRResult, OCRResult]:
         return (
-            self.recognize_digits(number_crop_path, expected_digits=expected_digits),
-            self.recognize_digits(price_crop_path, expected_digits=None),
+            self.recognize_digits(number_img_or_path, expected_digits=expected_digits),
+            self.recognize_digits(price_img_or_path, expected_digits=None),
         )
 
 
@@ -757,9 +766,9 @@ class MockOCREngine(OCREngine):
             raw = self.canned_results[str(p)]
         elif name in self.canned_results:
             raw = self.canned_results[name]
-        elif name.endswith("_num.png"):
+        elif name.endswith(("_num.jpg", "_num.png")):
             raw = "123"
-        elif name.endswith("_price.png"):
+        elif name.endswith(("_price.jpg", "_price.png")):
             raw = "100"
         else:
             raw = "0"

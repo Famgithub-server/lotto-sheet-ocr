@@ -689,3 +689,41 @@
      - Added `test_batch_calculate_draw_all_sheets_and_audit_log` (404 check, calculates valid sheets, skips empty sheet, isolates bad-price sheet error, verifies summary & `BATCH_CALCULATE` audit log).
 - **Verification:** `scan_wia.ps1` ASCII-only check passed; `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**36 passed, 0 failed**, `4.64s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.
+
+---
+
+## 2026-12-31 — Session 1 (OCR Core Speedup: ONNX Thread Pinning, In-Memory JPEG Crops, Global Hybrid Batching & Move-to-C-SSD)
+
+- **Active Model:** Gemini Neon (Medium) *(Performance Architect)*
+- **User Request:** Fix all OCR bottlenecks ("ช้าตอนกด อ่านเลข OCR แก้ทั้งหมด") and provide a safe way to move the project from `D:` (HDD) to `C:` (SSD).
+- **Plan (Delegated to `Gemini Helium (High)`):**
+  1. Pin ONNXRuntime `intra_op_num_threads=1, inter_op_num_threads=1` in `RapidOCREngine` + scale `ThreadPoolExecutor` cleanly to `min(6, os.cpu_count() or 4)` to eliminate 24-thread CPU contention.
+  2. Save cell thumbnails as fast JPEG (`quality=80`) and pass in-memory `np.ndarray` crops directly from `slice_zone_rows()` into `RapidOCR` (zero redundant HDD reads) + tighten slow `det` fallback confidence threshold to `< 0.55`.
+  3. Pool uncertain rows globally across all zones (grouped by `expected_digits`) in `hybrid` mode into `<= 6`-row mini-strips (1–2 Ollama calls per sheet instead of 9!).
+  4. Add 1-click `scripts/move_to_c_ssd.bat` using `robocopy` (excluding `.venv`, preserving `data/` & `.git/`, launching `C:\lotto-sheet-ocr\scripts\start_server.bat`).
+
+---
+
+## 2026-12-31 — Session 1 (OCR Core Speedup & SSD Migration Complete)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Upgrades:**
+  1. **Zero-Disk-Read JPEG Crops & ONNXRuntime Thread Pinning (`backend/image_ops.py`, `backend/ocr_engine.py`):**
+     - `slice_zone_rows()` now writes compact JPEG cell crops (`zone_{zone_id}_r{idx:03d}_num.jpg` / `_price.jpg`, quality `80`) and includes in-memory `"number_img"` / `"price_img"` `np.ndarray` references (never serialized to JSON/DB).
+     - `save_uncertain_mini_strip()` also accepts in-memory `np.ndarray` pairs alongside file paths for zero redundant disk reads in Hybrid Stage 2.
+     - `_prepare_cell_for_rapidocr()`, `_prepare_tight_ink_for_rec()`, `RapidOCREngine.recognize_digits()`, and `RapidOCREngine.recognize_zone_pair()` now accept `str | Path | np.ndarray` directly in memory.
+     - `RapidOCREngine._ensure_loaded()` pins `RapidOCR(use_cls=False, intra_op_num_threads=1, inter_op_num_threads=1)` with clean fallback to `RapidOCR(use_cls=False)` -> `RapidOCR()` to prevent ONNXRuntime thread contention.
+     - Lowered `RapidOCREngine.recognize_digits()` DBNet `det` fallback confidence threshold from `< 0.70` to `< 0.55` (preserving fallbacks on empty, `"0"`/`"00"`, and wrong `expected_digits`).
+     - Updated `MockOCREngine.recognize_digits()` to recognize both `.jpg` and `.png` crop suffixes.
+  2. **Multi-Core Scaling & Global Sheet-Wide Mini-Strip Batching (`backend/app.py`):**
+     - `_run_rapid_rows_parallel()` passes in-memory `number_img`/`price_img` arrays directly and scales thread pool to `min(6, os.cpu_count() or 4)`.
+     - Refactored `hybrid` mode in `_execute_sheet_ocr()` into 2 global stages: **Stage 1** runs parallel in-memory RapidOCR across ALL zones (progress `0% -> 60%`); **Stage 2** pools ALL uncertain rows sheet-wide, groups them by `expected_digits`, chunks each group into `<= 6`-row mini-strips (`global_mini_d{digits}_{chunk_idx}.jpg`), invokes Ollama once per global chunk with `try/except` resilience (recording fallback errors per contributing zone), merges back using field-level digit-length-guarded rules, and advances progress `60% -> 100%`.
+     - Added sheet-level timing summary print: `[OCR] Sheet #<id> complete via <engine>: <total_rows> rows in <elapsed:.2f}s`.
+     - Fixed a small variable typo (`cz` -> `cz_idx`) caught immediately by `test_rapidocr_tight_ink_fallback_and_resilient_hybrid`.
+  3. **1-Click Safe SSD Migration Script (`scripts/move_to_c_ssd.bat`):**
+     - Created pure-ASCII `cmd.exe`-safe script checking if already on `C:\lotto-sheet-ocr`, prompting `[Y/N]`, copying via `robocopy "%SRC%" "C:\lotto-sheet-ocr" /E /XD .venv venv __pycache__ .pytest_cache /R:2 /W:1` (handling exit codes `0..7` as success and `>= 8` as error), keeping the original `D:` folder as backup, confirming `data\db.sqlite`, `data\sheets\`, `data\previews\`, `data\crops\`, and `.git\` were copied, reminding to re-run `C:\lotto-sheet-ocr\scripts\install_autostart.bat`, and offering to launch `C:\lotto-sheet-ocr\scripts\start_server.bat`.
+  4. **Tests (`tests/test_api_and_image.py`):**
+     - Updated crop assertions for `.jpg` thumbnails + in-memory `np.ndarray` presence, updated RapidOCR fallback confidence test for `< 0.55`, and updated 4 mocked `recognize_zone_pair` helpers to track exact `id(number_img)` -> `row_index` (verifying zero-copy in-memory handoff under parallelism).
+     - Added `test_rapidocr_in_memory_onnx_threads_and_global_hybrid_batching` covering `intra_op_num_threads=1`/`inter_op_num_threads=1`, zero-disk-read `np.ndarray` input (asserting `read_image` is never called), `0.62` staying on fast rec-only path, and 2 same-digit zones (2 uncertain rows each) batching into **only 1 Ollama mini-strip call**.
+- **Verification:** `.venv/bin/pytest -v` — **37 passed, 0 failed** (`4.66s`, 1 existing Starlette `httpx` deprecation warning); `scripts/move_to_c_ssd.bat` ASCII check passed (`2685` bytes).
+- **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.

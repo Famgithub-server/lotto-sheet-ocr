@@ -352,8 +352,10 @@ def slice_zone_rows(
 ) -> list[dict[str, Any]]:
     """Slice a normalized zone ``(x, y, w, h, split_ratio)`` into ``[number, price]`` row crops.
 
-    Saves lightweight PNG crops into ``<crops_dir>/sheet_<sheet_id>/`` and returns row
-    metadata including normalized bounding boxes, ink densities, and crop file paths.
+    Saves lightweight JPEG crops (quality 80) into ``<crops_dir>/sheet_<sheet_id>/``
+    and returns row metadata including normalized bounding boxes, ink densities,
+    crop file paths, and in-memory ``number_img``/``price_img`` numpy arrays
+    (for zero-disk-read OCR — never serialize numpy arrays to JSON/DB).
     """
     img = read_image(image_path)
     img_h, img_w = img.shape[:2]
@@ -390,10 +392,10 @@ def slice_zone_rows(
         if skip_blank and is_blank:
             continue
 
-        num_path = out_dir / f"zone_{zone_id}_r{row_idx:03d}_num.png"
-        price_path = out_dir / f"zone_{zone_id}_r{row_idx:03d}_price.png"
-        write_image(num_path, num_crop)
-        write_image(price_path, price_crop)
+        num_path = out_dir / f"zone_{zone_id}_r{row_idx:03d}_num.jpg"
+        price_path = out_dir / f"zone_{zone_id}_r{row_idx:03d}_price.jpg"
+        write_image(num_path, num_crop, quality=80)
+        write_image(price_path, price_crop, quality=80)
 
         rows.append(
             {
@@ -408,6 +410,8 @@ def slice_zone_rows(
                 },
                 "number_crop_path": str(num_path),
                 "price_crop_path": str(price_path),
+                "number_img": num_crop,
+                "price_img": price_crop,
                 "number_ink": round(num_ink, 5),
                 "price_ink": round(price_ink, 5),
                 "is_blank": is_blank,
@@ -495,13 +499,13 @@ def _fit_cell_to_box(bgr: np.ndarray, box_w: int, box_h: int) -> np.ndarray:
 
 
 def save_uncertain_mini_strip(
-    row_crop_pairs: Sequence[tuple[str | Path, str | Path]],
+    row_crop_pairs: Sequence[tuple[str | Path | np.ndarray, str | Path | np.ndarray]],
     output_path: str | Path,
     *,
     max_width: int = 280,
     row_height: int = 44,
 ) -> Path:
-    """Stitch a small batch of ``(number_crop_path, price_crop_path)`` pairs into a compact mini-strip.
+    """Stitch a small batch of ``(number_img_or_path, price_img_or_path)`` pairs into a compact mini-strip.
 
     Layout per row (height ``row_height``):
       ``[24px index gutter: 0, 1, ...] | [number half] | 1px divider | [price half]``
@@ -542,16 +546,18 @@ def save_uncertain_mini_strip(
         # Subtle vertical separator after index gutter
         cv2.line(canvas, (gutter_w - 1, y0), (gutter_w - 1, y1 - 1), gutter_sep_color, 1)
 
-        # Number crop on left half
-        num_img = _enhance_cell_for_strip(read_image(num_path))
+        # Number crop on left half (use in-memory array directly when provided)
+        num_src = num_path if isinstance(num_path, np.ndarray) else read_image(num_path)
+        num_img = _enhance_cell_for_strip(num_src)
         canvas[y0:y1, gutter_w : gutter_w + num_w] = _fit_cell_to_box(num_img, num_w, rh)
 
         # Thin 1px gray vertical divider between number and price
         div_x = gutter_w + num_w
         cv2.line(canvas, (div_x, y0), (div_x, y1 - 1), divider_color, 1)
 
-        # Price crop on right half
-        price_img = _enhance_cell_for_strip(read_image(price_path))
+        # Price crop on right half (use in-memory array directly when provided)
+        price_src = price_path if isinstance(price_path, np.ndarray) else read_image(price_path)
+        price_img = _enhance_cell_for_strip(price_src)
         canvas[y0:y1, div_x + 1 : div_x + 1 + price_w] = _fit_cell_to_box(price_img, price_w, rh)
 
         # 1px horizontal separator between rows

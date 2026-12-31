@@ -90,6 +90,10 @@ def test_preprocess_detect_grid_and_slice_zones(tmp_path: Path) -> None:
     for r in rows_non_blank:
         assert Path(r["number_crop_path"]).exists()
         assert Path(r["price_crop_path"]).exists()
+        assert r["number_crop_path"].endswith("_num.jpg")
+        assert r["price_crop_path"].endswith("_price.jpg")
+        assert isinstance(r["number_img"], np.ndarray)
+        assert isinstance(r["price_img"], np.ndarray)
 
     rows_all = slice_zone_rows(
         sheet_path, zone, crops_dir, sheet_id=1, zone_id=11, skip_blank=False
@@ -1722,13 +1726,24 @@ def test_rapidocr_tight_ink_fallback_and_resilient_hybrid(
     assert len(seen_calls) == 2
     assert seen_calls[1][1] == {"use_det": True, "use_cls": False, "use_rec": True}
 
-    # 1d. Low confidence (< 0.70) from rec-only triggers det+rec fallback
+    # 1d. Confidence 0.60 stays on fast rec-only path (>= 0.55); < 0.55 triggers det+rec fallback
+    seen_calls.clear()
+
+    def fake_mid_conf_fast(img, **kwargs):
+        seen_calls.append((img.shape, kwargs))
+        return ([["427", 0.60]], 0.01)
+
+    eng._engine = fake_mid_conf_fast
+    res_mid = eng.recognize_digits(cell_path, expected_digits=3)
+    assert res_mid.text == "427"
+    assert len(seen_calls) == 1
+
     seen_calls.clear()
 
     def fake_low_conf_fallback(img, **kwargs):
         seen_calls.append((img.shape, kwargs))
         if kwargs.get("use_det") is False:
-            return ([["421", 0.60]], 0.01)
+            return ([["421", 0.50]], 0.01)
         return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "427", 0.90]], 0.01)
 
     eng._engine = fake_low_conf_fallback
@@ -1807,9 +1822,22 @@ def test_rapidocr_tight_ink_fallback_and_resilient_hybrid(
             },
         )
 
-        def fake_rapid_pair(num_path, _price_path, expected_digits=None):
+        import backend.app as app_module
+
+        orig_slice = app_module.slice_zone_rows
+        row_id_map: dict[int, int] = {}
+
+        def track_slice(*args, **kwargs):
+            sliced = orig_slice(*args, **kwargs)
+            for r in sliced:
+                row_id_map[id(r["number_img"])] = r["row_index"]
+            return sliced
+
+        def fake_rapid_pair(num_input, price_input, expected_digits=None):
             del expected_digits
-            if "_r000_" in str(num_path):
+            assert isinstance(num_input, np.ndarray)
+            assert isinstance(price_input, np.ndarray)
+            if row_id_map[id(num_input)] == 0:
                 return (
                     OCRResult("123", "123", Decimal("0.92")),
                     OCRResult("100", "100", Decimal("0.95")),
@@ -1820,6 +1848,7 @@ def test_rapidocr_tight_ink_fallback_and_resilient_hybrid(
             )
 
         with (
+            patch.object(app_module, "slice_zone_rows", side_effect=track_slice),
             patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
             patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
             patch.object(
@@ -1923,11 +1952,23 @@ def test_rapidocr_thread_safe_load_and_parallel_row_order(
             },
         )
 
+        import backend.app as app_module
+
+        orig_slice = app_module.slice_zone_rows
+        row_id_map: dict[int, int] = {}
+
+        def track_slice(*args, **kwargs):
+            sliced = orig_slice(*args, **kwargs)
+            for r in sliced:
+                row_id_map[id(r["number_img"])] = r["row_index"]
+            return sliced
+
         # Force row 0 to finish slower than rows 1-3 to prove row order is preserved
-        def fake_pair_with_out_of_order_finish(num_path, _price_path, expected_digits=None):
+        def fake_pair_with_out_of_order_finish(num_input, price_input, expected_digits=None):
             del expected_digits
-            name = Path(num_path).name
-            row_idx = int(name.split("_r")[1].split("_")[0])
+            assert isinstance(num_input, np.ndarray)
+            assert isinstance(price_input, np.ndarray)
+            row_idx = row_id_map[id(num_input)]
             time.sleep(0.06 if row_idx == 0 else 0.005)
             return (
                 OCRResult(f"{100 + row_idx}", f"{100 + row_idx}", Decimal("0.95")),
@@ -1935,6 +1976,7 @@ def test_rapidocr_thread_safe_load_and_parallel_row_order(
             )
 
         with (
+            patch.object(app_module, "slice_zone_rows", side_effect=track_slice),
             patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
             patch.object(
                 RapidOCREngine,
@@ -2024,11 +2066,24 @@ def test_mini_strip_dimensions_and_hybrid_chunking(
             },
         )
 
+        import backend.app as app_module
+
+        orig_slice = app_module.slice_zone_rows
+        row_id_map: dict[int, int] = {}
+
+        def track_slice(*args, **kwargs):
+            sliced = orig_slice(*args, **kwargs)
+            for r in sliced:
+                row_id_map[id(r["number_img"])] = r["row_index"]
+            return sliced
+
         confident_rows = {0: ("111", "10"), 5: ("555", "50")}
 
-        def fake_rapid_pair(num_path, _price_path, expected_digits=None):
+        def fake_rapid_pair(num_input, price_input, expected_digits=None):
             del expected_digits
-            row_idx = int(Path(num_path).name.split("_r")[1].split("_")[0])
+            assert isinstance(num_input, np.ndarray)
+            assert isinstance(price_input, np.ndarray)
+            row_idx = row_id_map[id(num_input)]
             if row_idx in confident_rows:
                 n, p = confident_rows[row_idx]
                 return (
@@ -2070,6 +2125,7 @@ def test_mini_strip_dimensions_and_hybrid_chunking(
             ]
 
         with (
+            patch.object(app_module, "slice_zone_rows", side_effect=track_slice),
             patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
             patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
             patch.object(RapidOCREngine, "recognize_zone_pair", side_effect=fake_rapid_pair),
@@ -2451,9 +2507,22 @@ def test_hybrid_field_level_merge_and_digit_length_guard(
             5: (OCRResult("88", "88", Decimal("0.55")), OCRResult("20", "20", Decimal("0.95"))),
         }
 
-        def fake_rapid_pair(num_path, _price_path, expected_digits=None):
+        import backend.app as app_module
+
+        orig_slice = app_module.slice_zone_rows
+        row_id_map: dict[int, int] = {}
+
+        def track_slice(*args, **kwargs):
+            sliced = orig_slice(*args, **kwargs)
+            for r in sliced:
+                row_id_map[id(r["number_img"])] = r["row_index"]
+            return sliced
+
+        def fake_rapid_pair(num_input, price_input, expected_digits=None):
             assert expected_digits == 2
-            row_idx = int(Path(num_path).name.split("_r")[1].split("_")[0])
+            assert isinstance(num_input, np.ndarray)
+            assert isinstance(price_input, np.ndarray)
+            row_idx = row_id_map[id(num_input)]
             return rapid_by_row[row_idx]
 
         vlm_rows = [
@@ -2466,6 +2535,7 @@ def test_hybrid_field_level_merge_and_digit_length_guard(
         ]
 
         with (
+            patch.object(app_module, "slice_zone_rows", side_effect=track_slice),
             patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
             patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
             patch.object(RapidOCREngine, "recognize_zone_pair", side_effect=fake_rapid_pair),
@@ -2689,3 +2759,186 @@ def test_batch_calculate_draw_all_sheets_and_audit_log(
         assert batch_log["after"]["calculated_count"] == 2
         assert batch_log["after"]["skipped_count"] == 1
         assert batch_log["after"]["error_count"] == 1
+
+
+def test_rapidocr_in_memory_onnx_threads_and_global_hybrid_batching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify ONNX thread pinning, zero-disk-read np.ndarray input, and global hybrid mini-strip batching."""
+    import sys
+    import types
+    from decimal import Decimal
+    from unittest.mock import patch
+
+    import backend.app as app_module
+    from backend.image_ops import read_image
+    from backend.ocr_engine import OCRResult, OllamaVLMEngine, RapidOCREngine, ZoneOCRRow
+
+    # 1. RapidOCREngine pins intra_op_num_threads=1 and inter_op_num_threads=1 when supported
+    seen_kwargs: list[dict[str, object]] = []
+
+    class FakeThreadedRapidOCR:
+        def __init__(self, **kwargs: object) -> None:
+            seen_kwargs.append(dict(kwargs))
+
+        def __call__(self, img: np.ndarray, **_kwargs: object):
+            assert isinstance(img, np.ndarray)
+            return ([["42", 0.62]], 0.01)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "rapidocr_onnxruntime",
+        types.SimpleNamespace(RapidOCR=FakeThreadedRapidOCR),
+    )
+
+    eng = RapidOCREngine()
+    loaded = eng._ensure_loaded()
+    assert isinstance(loaded, FakeThreadedRapidOCR)
+    assert seen_kwargs == [
+        {"use_cls": False, "intra_op_num_threads": 1, "inter_op_num_threads": 1}
+    ]
+
+    # 2. RapidOCREngine.recognize_digits() accepts in-memory np.ndarray with ZERO disk reads
+    #    and keeps 0.62 confidence on the fast rec-only path (>= 0.55)
+    cell = np.full((60, 120, 3), 255, dtype=np.uint8)
+    cv2.putText(cell, "42", (28, 42), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (20, 20, 20), 3)
+    with patch("backend.ocr_engine.read_image", side_effect=AssertionError("Should not read from disk")):
+        res = eng.recognize_digits(cell, expected_digits=2)
+    assert res.text == "42"
+    assert res.confidence == Decimal("0.6200")
+
+    # 3. Global sheet-wide mini-strip batching in hybrid mode:
+    #    2 zones of expected_digits=2 ("บน"), each with 2 uncertain rows (4 total)
+    #    => ONLY 1 Ollama mini-strip call (instead of 2!) merging accurately into both zones.
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    sample_file = _create_synthetic_sheet(tmp_path / "global_hybrid.png", num_pairs=2, num_rows=3)
+
+    with TestClient(app) as client:
+        with sample_file.open("rb") as fh:
+            sid = client.post(
+                "/api/sheets/upload",
+                files={"file": ("global_hybrid.png", fh, "image/png")},
+                data={"customer_name": "GlobalHybrid"},
+            ).json()["id"]
+
+        pairs = client.get(f"/api/sheets/{sid}/grid").json()["column_pairs"]
+        assert len(pairs) == 2
+        z_res = client.post(
+            f"/api/sheets/{sid}/zones",
+            json={
+                "zones": [
+                    {
+                        "label": "Z1-2D",
+                        "category": "บน",
+                        "x": pairs[0]["x"],
+                        "y": pairs[0]["y"],
+                        "w": pairs[0]["w"],
+                        "h": pairs[0]["h"],
+                        "split_ratio": pairs[0]["split_ratio"],
+                        "mode": "GRID_SNAP",
+                    },
+                    {
+                        "label": "Z2-2D",
+                        "category": "บน",
+                        "x": pairs[1]["x"],
+                        "y": pairs[1]["y"],
+                        "w": pairs[1]["w"],
+                        "h": pairs[1]["h"],
+                        "split_ratio": pairs[1]["split_ratio"],
+                        "mode": "GRID_SNAP",
+                    },
+                ]
+            },
+        )
+        assert z_res.status_code == 200
+        z1_id, z2_id = z_res.json()["zones"][0]["id"], z_res.json()["zones"][1]["id"]
+
+        orig_slice = app_module.slice_zone_rows
+        row_lookup: dict[int, tuple[int, int]] = {}
+
+        def track_slice(*args, **kwargs):
+            sliced = orig_slice(*args, **kwargs)
+            for r in sliced:
+                row_lookup[id(r["number_img"])] = (r["zone_id"], r["row_index"])
+            return sliced
+
+        def fake_rapid_pair(num_input, price_input, expected_digits=None):
+            assert expected_digits == 2
+            assert isinstance(num_input, np.ndarray)
+            assert isinstance(price_input, np.ndarray)
+            zid, ridx = row_lookup[id(num_input)]
+            # Row 0 in each zone is confident; rows 1 & 2 in each zone are uncertain (4 uncertain total)
+            if ridx == 0:
+                num = "11" if zid == z1_id else "22"
+                price = "10" if zid == z1_id else "20"
+                return (
+                    OCRResult(num, num, Decimal("0.96")),
+                    OCRResult(price, price, Decimal("0.96")),
+                )
+            return (
+                OCRResult("9", "9", Decimal("0.40")),  # wrong length + low conf
+                OCRResult("50", "50", Decimal("0.92")),  # valid price (must be preserved!)
+            )
+
+        strip_calls: list[dict[str, object]] = []
+
+        def fake_global_strip(strip_path, *, expected_rows=None, expected_digits=None, num_predict=None):
+            s_img = read_image(strip_path)
+            strip_calls.append(
+                {
+                    "width": s_img.shape[1],
+                    "expected_rows": expected_rows,
+                    "expected_digits": expected_digits,
+                    "num_predict": num_predict,
+                }
+            )
+            return [
+                ZoneOCRRow(0, "31", "99", "31", "99", Decimal("0.90")),  # Z1 row 1
+                ZoneOCRRow(1, "32", "99", "32", "99", Decimal("0.90")),  # Z1 row 2
+                ZoneOCRRow(2, "41", "99", "41", "99", Decimal("0.90")),  # Z2 row 1
+                ZoneOCRRow(3, "42", "99", "42", "99", Decimal("0.90")),  # Z2 row 2
+            ]
+
+        with (
+            patch.object(app_module, "slice_zone_rows", side_effect=track_slice),
+            patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
+            patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
+            patch.object(RapidOCREngine, "recognize_zone_pair", side_effect=fake_rapid_pair),
+            patch.object(OllamaVLMEngine, "recognize_zone_strip", side_effect=fake_global_strip),
+        ):
+            res_hybrid = client.post(
+                f"/api/sheets/{sid}/ocr",
+                json={"engine": "hybrid", "skip_blank": False},
+            )
+
+        assert res_hybrid.status_code == 200
+        # Crucial assertion: ONLY 1 global Ollama mini-strip call across BOTH zones!
+        assert len(strip_calls) == 1
+        assert strip_calls[0]["expected_rows"] == 4
+        assert strip_calls[0]["expected_digits"] == 2
+        assert strip_calls[0]["width"] <= 280
+
+        entries = res_hybrid.json()["entries"]
+        z1_entries = [e for e in entries if e["zone_id"] == z1_id]
+        z2_entries = [e for e in entries if e["zone_id"] == z2_id]
+        assert [(e["verified_number"], e["verified_price"]) for e in z1_entries] == [
+            ("11", 10),
+            ("31", 50),
+            ("32", 50),
+        ]
+        assert [(e["verified_number"], e["verified_price"]) for e in z2_entries] == [
+            ("22", 20),
+            ("41", 50),
+            ("42", 50),
+        ]
+
+        captured = capsys.readouterr().out
+        assert f"[OCR] Sheet #{sid} complete via hybrid: 6 rows in" in captured
