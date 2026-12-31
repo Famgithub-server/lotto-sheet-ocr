@@ -128,3 +128,13 @@
 
 - Added `.gitignore` (excluding `.venv/`, `__pycache__/`, `.pytest_cache/`, and local `data/` scans/SQLite database).
 - Initialized Git repository on branch `main`, committed v1.0 codebase, and pushed to private GitHub repository `Famgithub-server/lotto-sheet-ocr`.
+
+---
+
+## 2026-12-31 — Session 1 (UI Layout Polish from Live Browser Inspection)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Fixed in `frontend/styles.css`:**
+  1. **Top tab bar (`.tabbar` / `.tab-btn`):** Eliminated the unintended vertical scrollbar at `1280x800` by adding `overflow-y: hidden;` (preserving `overflow-x: auto;` for narrow screens), replacing `margin-bottom: -2px` with a flush `box-shadow: inset 0 -2px 0 var(--border)` baseline on `.tabbar` (and `.tab-btn:hover`), and aligning tab buttons cleanly (`display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; line-height: 1.4;`).
+  2. **Tab 4 `เลขอั้น / จ่ายครึ่ง` card (`.restricted-form` / `.form-row-4`):** Changed `.form-row-4` to a clean 2-row responsive grid (`repeat(2, minmax(0, 1fr))`, collapsing to `1fr` at `<=640px`), added `min-width: 0` on `.field` and `.settings-col`, constrained `.field > input/select/textarea` to `width: 100%; min-width: 0; max-width: 100%;`, and added `margin-bottom: 12px` on `.restricted-form` so all inputs and the `ประเภท` select stay neatly inside the card boundary at both `1280x800` and `1024px`.
+- **Verification:** `.venv/bin/pytest -v` — **13 passed, 0 failed** (`1.10s`, 1 existing Starlette `httpx` deprecation warning).
