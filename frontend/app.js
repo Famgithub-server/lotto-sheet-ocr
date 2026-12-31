@@ -1,0 +1,1774 @@
+/**
+ * Lotto Sheet OCR & Calculation System — Lightweight Notebook Web UI
+ * Pure Vanilla JavaScript (zero bundler, zero framework, <150 MB RAM footprint).
+ */
+(function () {
+  "use strict";
+
+  const CATEGORY_ORDER = [
+    "ท้ายที่ 1",
+    "โต๊ดท้าย",
+    "ท้าย+โต๊ดท้าย",
+    "บน",
+    "ล่าง",
+  ];
+
+  const CATEGORY_HOTKEYS = {
+    "1": "ท้ายที่ 1",
+    "2": "โต๊ดท้าย",
+    "3": "ท้าย+โต๊ดท้าย",
+    "4": "บน",
+    "5": "ล่าง",
+  };
+
+  const ISSUE_LABELS = {
+    MISSING_NUMBER: "ไม่พบเลข",
+    MISSING_PRICE: "ไม่พบราคา",
+    MISSING_OR_INVALID_PRICE: "ราคาไม่ถูกต้อง",
+    NON_POSITIVE_PRICE: "ราคาต้อง > 0",
+    INVALID_PRICE: "ราคาผิดรูปแบบ",
+    NON_DIGIT_NUMBER: "มีตัวอักษรปน",
+    UNKNOWN_CATEGORY: "ไม่รู้จักประเภท",
+  };
+
+  // Application State
+  const state = {
+    activeTab: "inbox",
+    systemInfo: null,
+    draws: [],
+    ruleSets: [],
+    sheets: [],
+    activeSheetId: null,
+    activeSheet: null,
+    activeZones: [],
+    activeEntries: [],
+    activeChecksums: null,
+    activeRuleSet: null,
+    activeCalculations: [],
+    activeCalcSummary: null,
+    entriesDirty: false,
+    dirtyEntryKeys: new Set(),
+    lastErrorCursor: -1,
+    selectedDrawId: null,
+    selectedDrawDetail: null,
+    selectedRuleId: null,
+    mapper: null,
+    selectedZoneIndex: -1,
+    uploadFile: null,
+  };
+
+  // -------------------------------------------------------------------------
+  // Helpers: DOM, Escaping, Formatting, Toast, API
+  // -------------------------------------------------------------------------
+  const $ = (id) => document.getElementById(id);
+
+  function esc(val) {
+    if (val === null || val === undefined) return "";
+    return String(val)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function catColor(category) {
+    return (window.getCategoryColor && window.getCategoryColor(category)) || "#475569";
+  }
+
+  function formatIssue(issue) {
+    if (!issue) return "";
+    if (issue.startsWith("DIGIT_LENGTH_MISMATCH:")) {
+      const m = issue.match(/expected_(\d+)_got_(\d+)/);
+      if (m) return `ต้องมี ${m[1]} หลัก (ได้ ${m[2]})`;
+    }
+    const base = issue.split(":")[0];
+    return ISSUE_LABELS[base] || issue;
+  }
+
+  // Exact decimal-safe formatting using string manipulation (no binary float math)
+  function fmtNumberStr(val) {
+    if (val === null || val === undefined || val === "") return "-";
+    const s = String(val).replace(/,/g, "").trim();
+    if (!s || !/^-?\d+(\.\d+)?$/.test(s)) return s;
+    const neg = s.startsWith("-");
+    const unsigned = neg ? s.slice(1) : s;
+    const parts = unsigned.split(".");
+    const intPart = parts[0].replace(/^0+(?=\d)/, "").replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    const fracPart = parts[1] ? parts[1].replace(/0+$/, "") : "";
+    return (neg ? "-" : "") + intPart + (fracPart ? "." + fracPart : "");
+  }
+
+  // Exact integer cents helper (scaled by 100) using BigInt to avoid float errors
+  function toCents(val) {
+    if (val === null || val === undefined || val === "") return 0n;
+    const s = String(val).replace(/,/g, "").trim();
+    if (!/^-?\d+(\.\d+)?$/.test(s)) return 0n;
+    const neg = s.startsWith("-");
+    const unsigned = neg ? s.slice(1) : s;
+    const [intS, fracRaw = ""] = unsigned.split(".");
+    const fracS = (fracRaw + "00").slice(0, 2);
+    const cents = BigInt(intS || "0") * 100n + BigInt(fracS);
+    return neg ? -cents : cents;
+  }
+
+  function centsToStr(cents) {
+    const neg = cents < 0n;
+    const abs = neg ? -cents : cents;
+    const intP = (abs / 100n).toString();
+    const fracP = (abs % 100n).toString().padStart(2, "0");
+    return (neg ? "-" : "") + intP + (fracP === "00" ? "" : "." + fracP.replace(/0+$/, ""));
+  }
+
+  function fmtDateTime(iso) {
+    if (!iso) return "-";
+    try {
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return iso;
+      return d.toLocaleString("th-TH", {
+        day: "2-digit",
+        month: "2-digit",
+        year: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    } catch (_e) {
+      return iso;
+    }
+  }
+
+  function showToast(message, type = "info", duration = 3800) {
+    const box = $("toast-container");
+    const el = document.createElement("div");
+    el.className = `toast toast-${type}`;
+    el.textContent = message;
+    box.appendChild(el);
+    setTimeout(() => {
+      el.remove();
+    }, duration);
+  }
+
+  async function apiFetch(url, options = {}) {
+    const headers = Object.assign({}, options.headers || {});
+    if (options.body && !(options.body instanceof FormData) && !headers["Content-Type"]) {
+      headers["Content-Type"] = "application/json";
+    }
+    const resp = await fetch(url, Object.assign({}, options, { headers }));
+    let data = null;
+    const ct = resp.headers.get("content-type") || "";
+    if (ct.includes("application/json")) {
+      data = await resp.json();
+    } else {
+      data = await resp.text();
+    }
+    if (!resp.ok) {
+      const err = new Error(
+        (data && data.detail && (typeof data.detail === "string" ? data.detail : data.detail.message)) ||
+          `HTTP ${resp.status}`
+      );
+      err.status = resp.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  function categoryOptionsHtml(selected) {
+    const list = state.activeRuleSet && state.activeRuleSet.rules
+      ? Object.keys(state.activeRuleSet.rules)
+      : CATEGORY_ORDER;
+    return list
+      .map((cat) => `<option value="${esc(cat)}" ${cat === selected ? "selected" : ""}>${esc(cat)}</option>`)
+      .join("");
+  }
+
+  function drawOptionsHtml(selectedId, placeholder = "-- ยังไม่ระบุงวด --") {
+    let html = `<option value="">${esc(placeholder)}</option>`;
+    for (const d of state.draws) {
+      const label = d.label ? `${d.draw_date} (${d.label})` : d.draw_date;
+      const sel = String(d.id) === String(selectedId ?? "") ? "selected" : "";
+      html += `<option value="${d.id}" ${sel}>${esc(label)}</option>`;
+    }
+    return html;
+  }
+
+  // -------------------------------------------------------------------------
+  // Navigation & System Info
+  // -------------------------------------------------------------------------
+  function switchTab(tabName) {
+    state.activeTab = tabName;
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      const isActive = btn.dataset.tab === tabName;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-selected", String(isActive));
+    });
+    document.querySelectorAll(".tab-panel").forEach((panel) => {
+      panel.classList.toggle("active", panel.id === `tab-${tabName}`);
+    });
+
+    if (tabName === "mapper") {
+      renderMapperVisibility();
+      if (state.mapper && state.activeSheet) {
+        setTimeout(() => state.mapper.fitToContainer(), 30);
+      }
+    } else if (tabName === "verify") {
+      renderVerifyVisibility();
+    } else if (tabName === "settings") {
+      refreshDraws().then(() => renderSettingsTab());
+      refreshRuleSets().then(() => renderRuleSetEditor());
+    } else if (tabName === "inbox") {
+      refreshSheets();
+    }
+  }
+
+  async function loadSystemInfo() {
+    try {
+      const info = await apiFetch("/api/system/info");
+      state.systemInfo = info;
+
+      const lanPill = $("pill-lan-url");
+      lanPill.textContent = `LAN: ${info.lan_url}`;
+      lanPill.className = "status-pill status-ok";
+
+      const engines = info.ocr_engines || [];
+      const avail = engines.filter((e) => e.available && e.name !== "mock");
+      const ocrPill = $("pill-ocr-status");
+      if (avail.length > 0) {
+        ocrPill.textContent = `OCR พร้อมใช้: ${avail.map((e) => e.name).join(", ")}`;
+        ocrPill.className = "status-pill status-ok";
+      } else {
+        ocrPill.textContent = "OCR: เฉพาะโหมดทดสอบ (mock)";
+        ocrPill.className = "status-pill status-warn";
+      }
+      ocrPill.title = engines.map((e) => `${e.name}: ${e.available ? "OK" : "OFF"} - ${e.message}`).join("\n");
+
+      // Populate OCR engine dropdown in Tab 2
+      const sel = $("mapper-ocr-engine");
+      const preferred = info.default_ocr_engine || "rapidocr";
+      sel.innerHTML = engines
+        .map((e) => {
+          const statusTag = e.available ? "พร้อมใช้" : "ไม่พร้อมใช้";
+          const isSel = e.name === preferred ? "selected" : "";
+          return `<option value="${esc(e.name)}" ${isSel}>${esc(e.name)} (${statusTag})</option>`;
+        })
+        .join("");
+      // Prefer first available engine if default is unavailable
+      const defObj = engines.find((e) => e.name === preferred);
+      if (defObj && !defObj.available) {
+        const firstOk = engines.find((e) => e.available);
+        if (firstOk) sel.value = firstOk.name;
+      }
+    } catch (err) {
+      $("pill-lan-url").textContent = "LAN: ติดต่อเซิร์ฟเวอร์ไม่ได้";
+      $("pill-lan-url").className = "status-pill status-err";
+      $("pill-ocr-status").textContent = "OCR: ไม่ทราบสถานะ";
+      $("pill-ocr-status").className = "status-pill status-err";
+      showToast(`ไม่สามารถโหลดข้อมูลระบบ: ${err.message}`, "err");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Data Fetching
+  // -------------------------------------------------------------------------
+  async function refreshDraws() {
+    try {
+      state.draws = await apiFetch("/api/draws");
+      $("upload-draw-id").innerHTML = drawOptionsHtml($("upload-draw-id").value);
+      $("mapper-draw-id").innerHTML = drawOptionsHtml(state.activeSheet?.draw_period_id, "-- ไม่ระบุ --");
+    } catch (err) {
+      showToast(`โหลดรายชื่องวดไม่สำเร็จ: ${err.message}`, "err");
+    }
+  }
+
+  async function refreshRuleSets() {
+    try {
+      state.ruleSets = await apiFetch("/api/rules");
+      if (!state.selectedRuleId && state.ruleSets.length) {
+        const def = state.ruleSets.find((r) => r.is_default) || state.ruleSets[0];
+        state.selectedRuleId = def.id;
+      }
+    } catch (err) {
+      showToast(`โหลดชุดกติกาไม่สำเร็จ: ${err.message}`, "err");
+    }
+  }
+
+  async function refreshSheets() {
+    try {
+      const status = $("inbox-status-filter").value;
+      const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+      state.sheets = await apiFetch(`/api/sheets${qs}`);
+      renderSheetsTable();
+      renderCopySourceDropdown();
+    } catch (err) {
+      showToast(`โหลดรายการแผ่นหวยไม่สำเร็จ: ${err.message}`, "err");
+    }
+  }
+
+  async function openSheet(sheetId, targetTab = "mapper") {
+    try {
+      const detail = await apiFetch(`/api/sheets/${sheetId}`);
+      state.activeSheetId = detail.sheet.id;
+      state.activeSheet = detail.sheet;
+      state.activeZones = detail.zones || [];
+      state.activeEntries = detail.entries || [];
+      state.activeChecksums = detail.checksums || null;
+      state.activeRuleSet = detail.rule_set || null;
+      state.activeCalculations = detail.latest_calculations || [];
+      state.activeCalcSummary = null;
+      state.entriesDirty = false;
+      state.dirtyEntryKeys.clear();
+      state.lastErrorCursor = -1;
+      state.selectedZoneIndex = state.activeZones.length ? 0 : -1;
+
+      await populateMapperSheet();
+      renderVerifyTab();
+      renderCopySourceDropdown();
+      switchTab(targetTab);
+    } catch (err) {
+      showToast(`เปิดแผ่นหวย #${sheetId} ไม่สำเร็จ: ${err.message}`, "err");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // TAB 1: INBOX & UPLOAD
+  // -------------------------------------------------------------------------
+  function renderSheetsTable() {
+    const tbody = $("sheets-tbody");
+    $("sheets-count").textContent = String(state.sheets.length);
+
+    if (!state.sheets.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="empty-cell">ยังไม่มีแผ่นหวยในระบบ &mdash; อัปโหลดรูปหรือกดสแกนโฟลเดอร์ Inbox</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = state.sheets
+      .map((s) => {
+        const cust = s.customer_name ? esc(s.customer_name) : '<span class="muted-text">(ยังไม่ระบุ)</span>';
+        const gt = s.grand_total !== null && s.grand_total !== undefined ? fmtNumberStr(s.grand_total) : "-";
+        return `
+          <tr>
+            <td><span class="sheet-id-tag">#${s.id}</span></td>
+            <td><strong>${cust}</strong></td>
+            <td class="muted-text">${esc(s.original_filename)}</td>
+            <td><span class="status-badge status-${esc(s.status)}">${esc(s.status)}</span></td>
+            <td class="num"><strong>${gt}</strong></td>
+            <td class="muted-text">${esc(s.ocr_engine || "-")}</td>
+            <td class="muted-text">${esc(fmtDateTime(s.created_at))}</td>
+            <td class="actions-col">
+              <button type="button" class="btn btn-secondary btn-xs" data-open-sheet="${s.id}" data-open-tab="mapper">เปิดลากโซน</button>
+              <button type="button" class="btn btn-primary btn-xs" data-open-sheet="${s.id}" data-open-tab="verify">เปิดตรวจทาน</button>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
+
+  function initInboxEvents() {
+    const dropzone = $("upload-dropzone");
+    const fileInput = $("upload-file-input");
+    const label = $("dropzone-label");
+
+    function setSelectedFile(file) {
+      state.uploadFile = file || null;
+      if (file) {
+        label.innerHTML = `เลือกไฟล์แล้ว: <strong>${esc(file.name)}</strong> (${Math.round(file.size / 1024)} KB)`;
+      } else {
+        label.innerHTML = "<strong>คลิกเลือกไฟล์รูป</strong> หรือลากรูปแผ่นหวยมาวางที่นี่";
+      }
+    }
+
+    fileInput.addEventListener("change", () => {
+      setSelectedFile(fileInput.files && fileInput.files[0]);
+    });
+
+    ["dragenter", "dragover"].forEach((ev) => {
+      dropzone.addEventListener(ev, (e) => {
+        e.preventDefault();
+        dropzone.classList.add("dragover");
+      });
+    });
+    ["dragleave", "drop"].forEach((ev) => {
+      dropzone.addEventListener(ev, (e) => {
+        e.preventDefault();
+        dropzone.classList.remove("dragover");
+      });
+    });
+    dropzone.addEventListener("drop", (e) => {
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) {
+        fileInput.value = "";
+        setSelectedFile(f);
+      }
+    });
+
+    $("upload-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const file = state.uploadFile || (fileInput.files && fileInput.files[0]);
+      if (!file) {
+        showToast("กรุณาเลือกไฟล์รูปแผ่นหวยก่อนอัปโหลด", "warn");
+        return;
+      }
+
+      const fd = new FormData();
+      fd.append("file", file);
+      const cust = $("upload-customer").value.trim();
+      if (cust) fd.append("customer_name", cust);
+      const drawId = $("upload-draw-id").value;
+      if (drawId) fd.append("draw_period_id", drawId);
+      const gt = $("upload-grand-total").value.trim();
+      if (gt !== "") fd.append("grand_total", gt);
+
+      const btn = $("btn-upload-submit");
+      btn.disabled = true;
+      btn.textContent = "กำลังอัปโหลด...";
+      try {
+        const created = await apiFetch("/api/sheets/upload", { method: "POST", body: fd });
+        showToast(`อัปโหลดแผ่นหวย #${created.id} สำเร็จ`, "ok");
+        $("upload-form").reset();
+        setSelectedFile(null);
+        await refreshSheets();
+        await openSheet(created.id, "mapper");
+      } catch (err) {
+        showToast(`อัปโหลดไม่สำเร็จ: ${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "อัปโหลดแผ่นหวย";
+      }
+    });
+
+    $("btn-scan-inbox").addEventListener("click", async () => {
+      const btn = $("btn-scan-inbox");
+      btn.disabled = true;
+      btn.textContent = "กำลังสแกน...";
+      try {
+        const res = await apiFetch("/api/inbox/scan", { method: "POST" });
+        if (res.imported_count > 0) {
+          showToast(`นำเข้าแผ่นหวยใหม่จาก Inbox จำนวน ${res.imported_count} แผ่น`, "ok");
+        } else {
+          showToast("ไม่พบไฟล์รูปใหม่ในโฟลเดอร์ data/inbox/", "info");
+        }
+        await refreshSheets();
+      } catch (err) {
+        showToast(`สแกน Inbox ไม่สำเร็จ: ${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "สแกนโฟลเดอร์ Inbox";
+      }
+    });
+
+    $("inbox-status-filter").addEventListener("change", refreshSheets);
+    $("btn-refresh-sheets").addEventListener("click", refreshSheets);
+
+    $("sheets-tbody").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-open-sheet]");
+      if (!btn) return;
+      openSheet(Number(btn.dataset.openSheet), btn.dataset.openTab || "mapper");
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // TAB 2: INTERACTIVE CANVAS ZONE-MAPPER
+  // -------------------------------------------------------------------------
+  function renderMapperVisibility() {
+    const hasSheet = Boolean(state.activeSheet);
+    $("mapper-empty-state").classList.toggle("hidden", hasSheet);
+    $("mapper-workspace").classList.toggle("hidden", !hasSheet);
+  }
+
+  async function populateMapperSheet() {
+    renderMapperVisibility();
+    if (!state.activeSheet) return;
+
+    const s = state.activeSheet;
+    $("mapper-sheet-badge").textContent = `#${s.id}`;
+    $("mapper-sheet-filename").textContent = s.original_filename || "";
+    $("mapper-customer").value = s.customer_name || "";
+    $("mapper-draw-id").innerHTML = drawOptionsHtml(s.draw_period_id, "-- ไม่ระบุ --");
+    $("mapper-grand-total").value = s.grand_total !== null && s.grand_total !== undefined ? s.grand_total : "";
+    $("grid-status-text").textContent = "";
+
+    if (!state.mapper) {
+      state.mapper = new window.ZoneMapperCanvas($("zone-canvas"), {
+        onChange: (zones, selIdx) => {
+          state.activeZones = zones;
+          state.selectedZoneIndex = selIdx;
+          renderZonesList();
+        },
+        onSelect: (selIdx) => {
+          state.selectedZoneIndex = selIdx;
+          renderZonesList();
+        },
+      });
+    }
+
+    state.mapper.setGridData(null);
+    state.mapper.setZones(state.activeZones, state.selectedZoneIndex);
+    renderZonesList();
+
+    if (s.preview_url) {
+      try {
+        await state.mapper.loadImage(s.preview_url);
+      } catch (err) {
+        showToast(`โหลดภาพตัวอย่างไม่สำเร็จ: ${err.message}`, "err");
+      }
+    }
+  }
+
+  function renderCopySourceDropdown() {
+    const sel = $("copy-source-sheet");
+    const others = state.sheets.filter((s) => s.id !== state.activeSheetId);
+    sel.innerHTML =
+      '<option value="">-- เลือกแผ่นต้นแบบ --</option>' +
+      others
+        .map((s) => `<option value="${s.id}">#${s.id} ${esc(s.customer_name || s.original_filename)}</option>`)
+        .join("");
+  }
+
+  function renderZonesList() {
+    const container = $("zones-list");
+    const zones = state.activeZones || [];
+    $("zones-count").textContent = String(zones.length);
+
+    if (!zones.length) {
+      container.innerHTML = '<div class="empty-cell">ยังไม่มีโซน &mdash; ลากกรอบบนรูปด้านซ้าย</div>';
+      return;
+    }
+
+    container.innerHTML = zones
+      .map((z, idx) => {
+        const color = catColor(z.category);
+        const selClass = idx === state.selectedZoneIndex ? "selected" : "";
+        const subVal = z.expected_subtotal !== null && z.expected_subtotal !== undefined ? z.expected_subtotal : "";
+        const hintVal = z.row_count_hint !== null && z.row_count_hint !== undefined ? z.row_count_hint : "";
+        return `
+          <div class="zone-item ${selClass}" data-zone-idx="${idx}" style="--zone-color:${color}">
+            <div class="zone-item-top">
+              <span class="zone-item-idx">#${idx + 1} ${esc(z.mode === "GRID_SNAP" ? "[Grid]" : "[Box]")}</span>
+              <button type="button" class="btn btn-danger-outline btn-xs" data-delete-zone="${idx}">ลบ</button>
+            </div>
+            <div class="zone-item-grid">
+              <label>
+                ประเภท
+                <select data-zfield="category" data-zidx="${idx}">
+                  ${categoryOptionsHtml(z.category)}
+                </select>
+              </label>
+              <label>
+                ชื่อโซน
+                <input type="text" data-zfield="label" data-zidx="${idx}" value="${esc(z.label || `โซน ${idx + 1}`)}">
+              </label>
+              <label>
+                รวมท้ายคอลัมน์
+                <input type="number" min="0" step="1" data-zfield="expected_subtotal" data-zidx="${idx}" value="${esc(subVal)}" placeholder="เช่น 1700">
+              </label>
+              <label>
+                จำนวนแถว (ถ้าทราบ)
+                <input type="number" min="1" step="1" data-zfield="row_count_hint" data-zidx="${idx}" value="${esc(hintVal)}" placeholder="อัตโนมัติ">
+              </label>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function setBrushCategory(category) {
+    document.querySelectorAll(".brush-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.category === category);
+    });
+    if (state.mapper) {
+      state.mapper.setActiveCategory(category);
+    }
+  }
+
+  function setDrawMode(mode) {
+    document.querySelectorAll("[data-draw-mode]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.drawMode === mode);
+    });
+    if (state.mapper) {
+      state.mapper.setDrawMode(mode);
+    }
+    $("mapper-mode-hint").textContent =
+      mode === "GRID_SNAP"
+        ? "โหมดจับเส้นตาราง: ลากคลุมคู่คอลัมน์และช่วงแถวที่ต้องการ (แบ่งครึ่งบน/ล่างได้) ระบบจะดูดเข้าเส้นตารางให้เอง"
+        : "โหมดลากกรอบอิสระ: ลากเมาส์ครอบคู่ [เลข | ราคา] • ลากเส้นแบ่งกลางเพื่อปรับสัดส่วน • กด Delete ลบกรอบที่เลือก";
+  }
+
+  function buildZonesPayload() {
+    return (state.activeZones || []).map((z, idx) => ({
+      zone_order: idx,
+      label: (z.label || `โซน ${idx + 1}`).trim(),
+      category: z.category,
+      x: Number(z.x),
+      y: Number(z.y),
+      w: Number(z.w),
+      h: Number(z.h),
+      split_ratio: Number(z.split_ratio || 0.55),
+      expected_subtotal:
+        z.expected_subtotal !== null && z.expected_subtotal !== undefined && z.expected_subtotal !== ""
+          ? parseInt(String(z.expected_subtotal), 10)
+          : null,
+      row_count_hint:
+        z.row_count_hint !== null && z.row_count_hint !== undefined && z.row_count_hint !== ""
+          ? parseInt(String(z.row_count_hint), 10)
+          : null,
+      mode: z.mode || "FREEHAND",
+    }));
+  }
+
+  async function saveSheetMetadataFromMapper() {
+    if (!state.activeSheetId) return;
+    const gtRaw = $("mapper-grand-total").value.trim();
+    const drawRaw = $("mapper-draw-id").value;
+    const payload = {
+      customer_name: $("mapper-customer").value.trim(),
+      draw_period_id: drawRaw ? Number(drawRaw) : null,
+      grand_total: gtRaw !== "" ? parseInt(gtRaw, 10) : null,
+    };
+    const updated = await apiFetch(`/api/sheets/${state.activeSheetId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+    state.activeSheet = updated;
+    await refreshSheets();
+    return updated;
+  }
+
+  async function saveZonesToBackend() {
+    if (!state.activeSheetId) return null;
+    await saveSheetMetadataFromMapper();
+    const res = await apiFetch(`/api/sheets/${state.activeSheetId}/zones`, {
+      method: "POST",
+      body: JSON.stringify({ zones: buildZonesPayload() }),
+    });
+    state.activeZones = res.zones || [];
+    if (state.mapper) state.mapper.setZones(state.activeZones, state.selectedZoneIndex);
+    renderZonesList();
+    return res;
+  }
+
+  function initMapperEvents() {
+    // Category Brush Palette
+    $("brush-palette").addEventListener("click", (e) => {
+      const btn = e.target.closest(".brush-btn");
+      if (btn) setBrushCategory(btn.dataset.category);
+    });
+
+    // Draw Mode toggle
+    $("btn-mode-freehand").addEventListener("click", () => setDrawMode("FREEHAND"));
+    $("btn-mode-grid").addEventListener("click", async () => {
+      setDrawMode("GRID_SNAP");
+      if (state.activeSheetId && state.mapper && !state.mapper.gridData) {
+        await detectAndApplyGrid();
+      }
+    });
+
+    // Auto-Grid button
+    $("btn-detect-grid").addEventListener("click", detectAndApplyGrid);
+
+    // Zoom control
+    $("mapper-zoom").addEventListener("change", (e) => {
+      if (state.mapper) state.mapper.setZoom(e.target.value);
+    });
+
+    // Save Metadata
+    $("btn-mapper-save-meta").addEventListener("click", async () => {
+      try {
+        await saveSheetMetadataFromMapper();
+        showToast("บันทึกข้อมูลหัวใบเรียบร้อยแล้ว", "ok");
+      } catch (err) {
+        showToast(`บันทึกหัวใบไม่สำเร็จ: ${err.message}`, "err");
+      }
+    });
+
+    // Zones side list editing
+    $("zones-list").addEventListener("click", (e) => {
+      const delBtn = e.target.closest("[data-delete-zone]");
+      if (delBtn) {
+        e.stopPropagation();
+        const idx = Number(delBtn.dataset.deleteZone);
+        state.activeZones.splice(idx, 1);
+        state.activeZones.forEach((z, i) => (z.zone_order = i));
+        state.selectedZoneIndex = Math.min(idx, state.activeZones.length - 1);
+        if (state.mapper) state.mapper.setZones(state.activeZones, state.selectedZoneIndex);
+        renderZonesList();
+        return;
+      }
+      const card = e.target.closest("[data-zone-idx]");
+      if (card) {
+        const idx = Number(card.dataset.zoneIdx);
+        state.selectedZoneIndex = idx;
+        if (state.mapper) state.mapper.setSelectedIndex(idx);
+        document.querySelectorAll(".zone-item").forEach((el) => {
+          el.classList.toggle("selected", Number(el.dataset.zoneIdx) === idx);
+        });
+      }
+    });
+
+    $("zones-list").addEventListener("input", (e) => {
+      const field = e.target.dataset.zfield;
+      if (!field) return;
+      const idx = Number(e.target.dataset.zidx);
+      const z = state.activeZones[idx];
+      if (!z) return;
+      if (field === "expected_subtotal" || field === "row_count_hint") {
+        z[field] = e.target.value.trim() === "" ? null : parseInt(e.target.value, 10);
+      } else {
+        z[field] = e.target.value;
+      }
+      if (field === "category" && state.mapper) {
+        state.mapper.setZones(state.activeZones, state.selectedZoneIndex);
+        renderZonesList();
+      }
+    });
+
+    $("zones-list").addEventListener("change", (e) => {
+      if (e.target.dataset.zfield === "category" && state.mapper) {
+        const idx = Number(e.target.dataset.zidx);
+        if (state.activeZones[idx]) {
+          state.activeZones[idx].category = e.target.value;
+          state.mapper.setZones(state.activeZones, state.selectedZoneIndex);
+          renderZonesList();
+        }
+      }
+    });
+
+    $("btn-clear-zones").addEventListener("click", () => {
+      if (!state.activeZones.length) return;
+      if (!confirm("ต้องการล้างกรอบโซนทั้งหมดบนแผ่นนี้หรือไม่?")) return;
+      state.activeZones = [];
+      state.selectedZoneIndex = -1;
+      if (state.mapper) state.mapper.setZones([], -1);
+      renderZonesList();
+    });
+
+    // Copy zones from another sheet
+    $("btn-copy-zones").addEventListener("click", async () => {
+      const srcId = $("copy-source-sheet").value;
+      if (!srcId) {
+        showToast("กรุณาเลือกแผ่นต้นแบบก่อนคัดลอก", "warn");
+        return;
+      }
+      try {
+        const res = await apiFetch(`/api/sheets/${state.activeSheetId}/zones/copy-from/${srcId}`, {
+          method: "POST",
+        });
+        state.activeZones = res.zones || [];
+        state.selectedZoneIndex = state.activeZones.length ? 0 : -1;
+        if (state.mapper) state.mapper.setZones(state.activeZones, state.selectedZoneIndex);
+        renderZonesList();
+        showToast(`คัดลอก ${state.activeZones.length} โซนจากแผ่น #${srcId} สำเร็จ (กรุณากรอกยอดรวมท้ายคอลัมน์ใหม่)`, "ok");
+      } catch (err) {
+        showToast(`คัดลอกโซนไม่สำเร็จ: ${err.message}`, "err");
+      }
+    });
+
+    // Save Zones
+    $("btn-save-zones").addEventListener("click", async () => {
+      const btn = $("btn-save-zones");
+      btn.disabled = true;
+      try {
+        const res = await saveZonesToBackend();
+        showToast(`บันทึกกรอบโซน ${res.zones.length} โซนเรียบร้อยแล้ว`, "ok");
+      } catch (err) {
+        showToast(`บันทึกกรอบไม่สำเร็จ: ${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // Save Zones & Run OCR
+    $("btn-save-and-ocr").addEventListener("click", async () => {
+      if (!state.activeZones.length) {
+        showToast("กรุณาลากอย่างน้อย 1 โซนก่อนสั่งอ่านเลข (Run OCR)", "warn");
+        return;
+      }
+      const btn = $("btn-save-and-ocr");
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "กำลังบันทึก & อ่านเลข...";
+      try {
+        await saveZonesToBackend();
+        const engine = $("mapper-ocr-engine").value || "rapidocr";
+        const skipBlank = $("mapper-skip-blank").checked;
+        const ocrRes = await apiFetch(`/api/sheets/${state.activeSheetId}/ocr`, {
+          method: "POST",
+          body: JSON.stringify({ engine, skip_blank: skipBlank }),
+        });
+        state.activeSheet = ocrRes.sheet;
+        state.activeEntries = ocrRes.entries || [];
+        state.activeChecksums = ocrRes.checksums || null;
+        state.activeCalculations = [];
+        state.activeCalcSummary = null;
+        state.entriesDirty = false;
+        state.dirtyEntryKeys.clear();
+        state.lastErrorCursor = -1;
+
+        showToast(`อ่านเลขเสร็จสิ้น (${ocrRes.engine}): พบ ${ocrRes.entry_count} แถว`, "ok");
+        renderVerifyTab();
+        switchTab("verify");
+        refreshSheets();
+      } catch (err) {
+        showToast(`รัน OCR ไม่สำเร็จ: ${err.message}`, "err", 6000);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+  }
+
+  async function detectAndApplyGrid() {
+    if (!state.activeSheetId) return;
+    const btn = $("btn-detect-grid");
+    btn.disabled = true;
+    btn.textContent = "กำลังตรวจจับ...";
+    try {
+      const grid = await apiFetch(`/api/sheets/${state.activeSheetId}/grid`);
+      if (state.mapper) state.mapper.setGridData(grid);
+      const pairCount = (grid.column_pairs || []).length;
+      $("grid-status-text").textContent = `พบตาราง: ${pairCount} คู่คอลัมน์ • ${grid.row_count || 0} แถว`;
+      setDrawMode("GRID_SNAP");
+      showToast(`ตรวจจับเส้นตารางสำเร็จ (${pairCount} คู่คอลัมน์)`, "ok");
+    } catch (err) {
+      showToast(`ตรวจจับเส้นตารางไม่สำเร็จ: ${err.message}`, "err");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "ตรวจจับเส้นตาราง (Auto-Grid)";
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // TAB 3: SIDE-BY-SIDE VERIFICATION & CALCULATION
+  // -------------------------------------------------------------------------
+  function renderVerifyVisibility() {
+    const hasSheet = Boolean(state.activeSheet);
+    $("verify-empty-state").classList.toggle("hidden", hasSheet);
+    $("verify-workspace").classList.toggle("hidden", !hasSheet);
+  }
+
+  function getEntryClientKey(entry, fallbackIdx) {
+    if (entry.id !== null && entry.id !== undefined) return `id:${entry.id}`;
+    if (!entry._tempKey) entry._tempKey = `tmp:${Date.now()}:${fallbackIdx}`;
+    return entry._tempKey;
+  }
+
+  function getEntryIssuesMap() {
+    const map = new Map();
+    const l3 = (state.activeChecksums && state.activeChecksums.level3_entries) || [];
+    for (const item of l3) {
+      if (item.entry_id !== null && item.entry_id !== undefined) {
+        map.set(`id:${item.entry_id}`, item.issues || []);
+      }
+    }
+    return map;
+  }
+
+  // Compute live zone sum in exact integer cents for immediate feedback as user types
+  function computeLiveZoneSumCents(zoneId) {
+    let total = 0n;
+    for (const e of state.activeEntries) {
+      if (e.zone_id !== zoneId || e.is_blank) continue;
+      if (e.verified_price === null || e.verified_price === undefined || e.verified_price === "") continue;
+      total += toCents(e.verified_price);
+    }
+    return total;
+  }
+
+  function updateLiveChecksumsBanner() {
+    if (!state.activeSheet) return;
+    let grandActualCents = 0n;
+    for (const z of state.activeZones) {
+      grandActualCents += computeLiveZoneSumCents(z.id);
+    }
+    const targetRaw = state.activeSheet.grand_total;
+    const banner = $("checksum-health-banner");
+    const targetEl = $("metric-grand-target");
+    const actualEl = $("metric-grand-actual");
+    const diffEl = $("metric-grand-diff");
+    const errEl = $("metric-error-count");
+    const warnEl = $("metric-warn-count");
+
+    actualEl.textContent = fmtNumberStr(centsToStr(grandActualCents));
+
+    const cs = state.activeChecksums;
+    const errCount = cs ? cs.error_count : 0;
+    const warnCount = cs ? cs.warning_count : 0;
+    errEl.textContent = `ผิด ${errCount}`;
+    errEl.className = errCount > 0 ? "pill-count err" : "pill-count ok";
+    warnEl.textContent = `เตือน ${warnCount}`;
+
+    if (targetRaw === null || targetRaw === undefined || targetRaw === "") {
+      targetEl.textContent = "ยังไม่ระบุ";
+      diffEl.textContent = "-";
+      banner.className = `card compact-card verify-banner ${errCount > 0 ? "health-err" : "health-warn"}`;
+    } else {
+      const targetCents = toCents(targetRaw);
+      const diffCents = grandActualCents - targetCents;
+      targetEl.textContent = fmtNumberStr(targetRaw);
+      if (diffCents === 0n) {
+        diffEl.textContent = "0 (ตรงกัน)";
+        banner.className = `card compact-card verify-banner ${errCount > 0 ? "health-err" : "health-ok"}`;
+      } else {
+        const sign = diffCents > 0n ? "+" : "";
+        diffEl.textContent = `${sign}${fmtNumberStr(centsToStr(diffCents))}`;
+        banner.className = "card compact-card verify-banner health-err";
+      }
+    }
+
+    $("verify-dirty-indicator").classList.toggle("hidden", !state.entriesDirty);
+  }
+
+  function renderVerifyTab() {
+    renderVerifyVisibility();
+    if (!state.activeSheet) return;
+
+    const s = state.activeSheet;
+    $("verify-sheet-badge").textContent = `#${s.id}`;
+    $("verify-customer-name").textContent = s.customer_name || s.original_filename || "ไม่ระบุชื่อ";
+    const stBadge = $("verify-status-badge");
+    stBadge.textContent = s.status;
+    stBadge.className = `status-badge status-${s.status}`;
+
+    updateLiveChecksumsBanner();
+
+    const container = $("verify-zones-container");
+    if (!state.activeZones.length) {
+      container.innerHTML = `
+        <div class="card empty-banner">
+          <p>แผ่นนี้ยังไม่มีกรอบโซน กรุณาลากโซนและรัน OCR ก่อน</p>
+          <button type="button" class="btn btn-primary" data-goto-tab="mapper">ไปหน้าลากโซน</button>
+        </div>`;
+      renderCalculationSection();
+      return;
+    }
+
+    const issueMap = getEntryIssuesMap();
+    const l1Map = new Map();
+    for (const zc of (state.activeChecksums && state.activeChecksums.level1_zones) || []) {
+      l1Map.set(zc.zone_id, zc);
+    }
+
+    container.innerHTML = state.activeZones
+      .map((z, zIdx) => {
+        const color = catColor(z.category);
+        const zEntries = state.activeEntries.filter((e) => e.zone_id === z.id);
+        const zc = l1Map.get(z.id);
+        const liveSumStr = centsToStr(computeLiveZoneSumCents(z.id));
+        const expSub = z.expected_subtotal;
+        let status = zc ? zc.status : "UNSET";
+        let diffText = "";
+        if (expSub !== null && expSub !== undefined && expSub !== "") {
+          const diffCents = computeLiveZoneSumCents(z.id) - toCents(expSub);
+          status = diffCents === 0n ? "MATCH" : "MISMATCH";
+          if (diffCents !== 0n) {
+            diffText = ` (ต่าง ${diffCents > 0n ? "+" : ""}${fmtNumberStr(centsToStr(diffCents))})`;
+          }
+        } else {
+          status = "UNSET";
+        }
+        const cardCls =
+          status === "MATCH" ? "zone-match" : status === "MISMATCH" ? "zone-mismatch" : "zone-unset";
+        const badgeText =
+          status === "MATCH" ? "MATCH" : status === "MISMATCH" ? `MISMATCH${diffText}` : "ยังไม่ระบุยอดรวม";
+
+        const rowsHtml = zEntries.length
+          ? zEntries
+              .map((entry, eIdx) => {
+                const eKey = getEntryClientKey(entry, eIdx);
+                const issues = issueMap.get(eKey) || [];
+                const isBlank = Boolean(entry.is_blank);
+                const hasNumErr = !isBlank && issues.some((i) => i.includes("NUMBER") || i.includes("DIGIT") || i.includes("CATEGORY"));
+                const hasPriceErr = !isBlank && issues.some((i) => i.includes("PRICE"));
+                const rowErr = !isBlank && issues.length > 0;
+                const numCrop = entry.number_crop_url
+                  ? `<img src="${esc(entry.number_crop_url)}" alt="เลข" class="crop-thumb" loading="lazy">`
+                  : '<span class="no-crop">เพิ่มเอง</span>';
+                const priceCrop = entry.price_crop_url
+                  ? `<img src="${esc(entry.price_crop_url)}" alt="ราคา" class="crop-thumb" loading="lazy">`
+                  : '<span class="no-crop">เพิ่มเอง</span>';
+                const issueBadges = !isBlank
+                  ? issues.map((is) => `<span class="issue-tag">${esc(formatIssue(is))}</span>`).join("")
+                  : "";
+                const rawNumHint =
+                  entry.raw_ocr_number && entry.raw_ocr_number !== entry.verified_number
+                    ? `<span class="raw-hint">OCR: ${esc(entry.raw_ocr_number)}</span>`
+                    : "";
+                const rawPriceHint =
+                  entry.raw_ocr_price && String(entry.raw_ocr_price) !== String(entry.verified_price ?? "")
+                    ? `<span class="raw-hint">OCR: ${esc(entry.raw_ocr_price)}</span>`
+                    : "";
+
+                return `
+                  <tr class="entry-row ${rowErr ? "row-error" : ""} ${isBlank ? "row-blank" : ""}" data-entry-key="${esc(eKey)}" data-zone-id="${z.id}">
+                    <td class="muted-text">${entry.row_index !== undefined && entry.row_index !== null ? entry.row_index + 1 : eIdx + 1}</td>
+                    <td>
+                      <div class="cell-pair">
+                        ${numCrop}
+                        <div>
+                          <input type="text" inputmode="numeric" class="verify-input ${hasNumErr ? "input-error" : ""}"
+                            data-efield="verified_number" data-ekey="${esc(eKey)}"
+                            value="${esc(entry.verified_number ?? "")}"
+                            ${isBlank ? "disabled" : ""}
+                            ${hasNumErr ? 'data-has-error="1"' : ""}>
+                          ${rawNumHint}
+                        </div>
+                      </div>
+                    </td>
+                    <td>
+                      <div class="cell-pair">
+                        ${priceCrop}
+                        <div>
+                          <input type="text" inputmode="numeric" class="verify-input ${hasPriceErr ? "input-error" : ""}"
+                            data-efield="verified_price" data-ekey="${esc(eKey)}"
+                            value="${esc(entry.verified_price ?? "")}"
+                            ${isBlank ? "disabled" : ""}
+                            ${hasPriceErr ? 'data-has-error="1"' : ""}>
+                          ${rawPriceHint}
+                        </div>
+                      </div>
+                    </td>
+                    <td>${issueBadges}</td>
+                    <td style="text-align:center">
+                      <input type="checkbox" title="ข้ามแถวนี้" data-efield="is_blank" data-ekey="${esc(eKey)}" ${isBlank ? "checked" : ""}>
+                    </td>
+                  </tr>
+                `;
+              })
+              .join("")
+          : '<tr><td colspan="5" class="empty-cell">ยังไม่มีแถวในโซนนี้</td></tr>';
+
+        return `
+          <div class="zone-verify-card ${cardCls}" data-verify-zone-id="${z.id}">
+            <div class="zone-verify-head">
+              <div class="zone-verify-title">
+                <span class="cat-pill" style="background:${color}">${esc(z.category)}</span>
+                <span>#${zIdx + 1} ${esc(z.label || `โซน ${zIdx + 1}`)}</span>
+              </div>
+              <div>
+                <span class="muted-text">รวม: <strong id="zsum-${z.id}">${fmtNumberStr(liveSumStr)}</strong> / ${expSub !== null && expSub !== undefined ? fmtNumberStr(expSub) : "-"}</span>
+                <span class="checksum-badge checksum-${status}" id="zbadge-${z.id}">${esc(badgeText)}</span>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="entry-table">
+                <thead>
+                  <tr>
+                    <th style="width:28px">#</th>
+                    <th>รูป &amp; ตัวเลข</th>
+                    <th>รูป &amp; ราคา</th>
+                    <th>หมายเหตุ</th>
+                    <th style="width:46px;text-align:center">ข้าม</th>
+                  </tr>
+                </thead>
+                <tbody>${rowsHtml}</tbody>
+              </table>
+            </div>
+            <div class="zone-verify-foot">
+              <span class="muted-text">${zEntries.filter((e) => !e.is_blank).length} รายการ</span>
+              <button type="button" class="btn btn-secondary btn-xs" data-add-row-zone="${z.id}">เพิ่มแถวเอง (+)</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    renderCalculationSection();
+  }
+
+  function updateZoneHeaderLive(zoneId) {
+    const z = state.activeZones.find((item) => item.id === zoneId);
+    if (!z) return;
+    const sumCents = computeLiveZoneSumCents(zoneId);
+    const sumEl = $(`zsum-${zoneId}`);
+    const badgeEl = $(`zbadge-${zoneId}`);
+    const cardEl = document.querySelector(`[data-verify-zone-id="${zoneId}"]`);
+    if (sumEl) sumEl.textContent = fmtNumberStr(centsToStr(sumCents));
+    if (z.expected_subtotal !== null && z.expected_subtotal !== undefined && z.expected_subtotal !== "") {
+      const diff = sumCents - toCents(z.expected_subtotal);
+      const status = diff === 0n ? "MATCH" : "MISMATCH";
+      const diffTxt = diff === 0n ? "" : ` (ต่าง ${diff > 0n ? "+" : ""}${fmtNumberStr(centsToStr(diff))})`;
+      if (badgeEl) {
+        badgeEl.className = `checksum-badge checksum-${status}`;
+        badgeEl.textContent = `${status}${diffTxt}`;
+      }
+      if (cardEl) {
+        cardEl.classList.remove("zone-match", "zone-mismatch", "zone-unset");
+        cardEl.classList.add(status === "MATCH" ? "zone-match" : "zone-mismatch");
+      }
+    }
+    updateLiveChecksumsBanner();
+  }
+
+  function findEntryByKey(eKey) {
+    for (let i = 0; i < state.activeEntries.length; i += 1) {
+      if (getEntryClientKey(state.activeEntries[i], i) === eKey) {
+        return state.activeEntries[i];
+      }
+    }
+    return null;
+  }
+
+  async function saveDirtyEntries() {
+    if (!state.activeSheetId) return null;
+    const toSend = [];
+    state.activeEntries.forEach((e, idx) => {
+      const key = getEntryClientKey(e, idx);
+      if (!state.dirtyEntryKeys.has(key) && e.id !== null && e.id !== undefined) return;
+      const item = {
+        verified_number: e.verified_number !== undefined && e.verified_number !== null ? String(e.verified_number).trim() : "",
+        verified_price: e.verified_price !== undefined && e.verified_price !== null && String(e.verified_price).trim() !== ""
+          ? String(e.verified_price).replace(/,/g, "").trim()
+          : null,
+        is_blank: Boolean(e.is_blank),
+        is_verified: !e.is_blank,
+      };
+      if (e.id !== null && e.id !== undefined) {
+        item.id = e.id;
+      } else {
+        item.zone_id = e.zone_id;
+        item.row_index = e.row_index || 0;
+        item.category = e.category;
+      }
+      toSend.push(item);
+    });
+
+    const res = await apiFetch(`/api/sheets/${state.activeSheetId}/entries`, {
+      method: "PUT",
+      body: JSON.stringify({ entries: toSend }),
+    });
+    state.activeEntries = res.entries || [];
+    state.activeChecksums = res.checksums || null;
+    state.entriesDirty = false;
+    state.dirtyEntryKeys.clear();
+    renderVerifyTab();
+    return res;
+  }
+
+  function jumpToNextError() {
+    const errorInputs = Array.from(
+      document.querySelectorAll('#verify-zones-container input.verify-input[data-has-error="1"]:not(:disabled)')
+    );
+    let targetList = errorInputs;
+    if (!targetList.length) {
+      // Fallback: jump to first input of a MISMATCH zone
+      targetList = Array.from(
+        document.querySelectorAll("#verify-zones-container .zone-mismatch input.verify-input:not(:disabled)")
+      );
+    }
+    if (!targetList.length) {
+      showToast("ไม่พบจุดผิดพลาด! ยอดและตัวเลขดูเรียบร้อยดี", "ok");
+      return;
+    }
+
+    document.querySelectorAll(".input-focus-err").forEach((el) => el.classList.remove("input-focus-err"));
+    state.lastErrorCursor = (state.lastErrorCursor + 1) % targetList.length;
+    const target = targetList[state.lastErrorCursor];
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    target.focus();
+    target.select();
+    target.classList.add("input-focus-err");
+    setTimeout(() => target.classList.remove("input-focus-err"), 1800);
+  }
+
+  async function verifyCurrentSheet(force = false, overrideNote = "") {
+    if (!state.activeSheetId) return;
+    if (state.entriesDirty) {
+      await saveDirtyEntries();
+    }
+    try {
+      const res = await apiFetch(`/api/sheets/${state.activeSheetId}/verify`, {
+        method: "POST",
+        body: JSON.stringify({ force, override_note: overrideNote }),
+      });
+      state.activeSheet = res.sheet;
+      state.activeChecksums = res.checksums || state.activeChecksums;
+      renderVerifyTab();
+      refreshSheets();
+      showToast("ยืนยันความถูกต้องของแผ่นหวยเรียบร้อยแล้ว (VERIFIED)", "ok");
+      $("override-modal").classList.add("hidden");
+    } catch (err) {
+      if (err.status === 409) {
+        const cs = err.data && err.data.detail && err.data.detail.checksums;
+        if (cs) state.activeChecksums = cs;
+        renderVerifyTab();
+        $("override-modal-summary").textContent =
+          `พบจุดผิดพลาด ${cs ? cs.error_count : "?"} จุด — แนะนำให้แก้ไขให้ยอดตรงก่อน หรือระบุหมายเหตุเพื่อบังคับยืนยัน`;
+        $("override-note-input").value = "";
+        $("override-modal").classList.remove("hidden");
+        return;
+      }
+      showToast(`ยืนยันไม่สำเร็จ: ${err.message}`, "err");
+    }
+  }
+
+  // Exact summary derivation from immutable calculation records (for page reloads)
+  function buildSummaryFromRecords(records) {
+    let gross = 0n;
+    let discount = 0n;
+    let netCost = 0n;
+    let payout = 0n;
+    let winners = 0;
+    const byCat = {};
+
+    for (const r of records) {
+      const g = toCents(r.base_amount);
+      const d = toCents(r.discount_amount);
+      const n = toCents(r.net_cost);
+      const p = toCents(r.payout_amount);
+      gross += g;
+      discount += d;
+      netCost += n;
+      payout += p;
+      if (r.is_winner) winners += 1;
+
+      if (!byCat[r.category]) {
+        byCat[r.category] = { records: 0, winners: 0, gross: 0n, discount: 0n, net: 0n, payout: 0n };
+      }
+      byCat[r.category].records += 1;
+      if (r.is_winner) byCat[r.category].winners += 1;
+      byCat[r.category].gross += g;
+      byCat[r.category].discount += d;
+      byCat[r.category].net += n;
+      byCat[r.category].payout += p;
+    }
+
+    const byCatFormatted = {};
+    for (const [cat, b] of Object.entries(byCat)) {
+      byCatFormatted[cat] = {
+        records: String(b.records),
+        winners: String(b.winners),
+        gross: centsToStr(b.gross),
+        discount: centsToStr(b.discount),
+        net_cost: centsToStr(b.net),
+        payout: centsToStr(b.payout),
+      };
+    }
+
+    return {
+      total_records: records.length,
+      winning_records: winners,
+      total_gross: centsToStr(gross),
+      total_discount: centsToStr(discount),
+      total_net_cost: centsToStr(netCost),
+      total_payout: centsToStr(payout),
+      customer_net_result: centsToStr(payout - netCost),
+      agent_net_result: centsToStr(netCost - payout),
+      by_category: byCatFormatted,
+      records,
+    };
+  }
+
+  function renderCalculationSection() {
+    const sec = $("calc-results-section");
+    const records = state.activeCalculations || [];
+    if (!records.length && !state.activeCalcSummary) {
+      sec.classList.add("hidden");
+      return;
+    }
+    sec.classList.remove("hidden");
+    const sum = state.activeCalcSummary || buildSummaryFromRecords(records);
+    const activeRecords = sum.records || records;
+
+    $("btn-export-csv").href = `/api/sheets/${state.activeSheetId}/export/csv`;
+    $("btn-export-xlsx").href = `/api/sheets/${state.activeSheetId}/export/xlsx`;
+
+    $("kpi-gross").textContent = fmtNumberStr(sum.total_gross);
+    $("kpi-discount").textContent = fmtNumberStr(sum.total_discount);
+    $("kpi-net-cost").textContent = fmtNumberStr(sum.total_net_cost);
+    $("kpi-payout").textContent = fmtNumberStr(sum.total_payout);
+
+    const agentCents = toCents(sum.agent_net_result);
+    const custCents = toCents(sum.customer_net_result);
+    const profitCard = $("kpi-profit-card");
+    profitCard.classList.remove("kpi-ok", "kpi-err");
+    profitCard.classList.add(agentCents >= 0n ? "kpi-ok" : "kpi-err");
+    $("kpi-profit-label").textContent = agentCents >= 0n ? "กำไรเจ้ามือ (สุทธิ)" : "เจ้ามือต้องจ่ายเพิ่ม (สุทธิ)";
+    $("kpi-profit").textContent = `${agentCents > 0n ? "+" : ""}${fmtNumberStr(sum.agent_net_result)}`;
+    $("kpi-profit-sub").textContent = `ฝั่งลูกค้า: ${custCents > 0n ? "+" : ""}${fmtNumberStr(sum.customer_net_result)} • ถูกรางวัล ${sum.winning_records} ขา`;
+
+    // Category breakdown
+    const catBody = $("calc-by-category-tbody");
+    const catEntries = Object.entries(sum.by_category || {});
+    catBody.innerHTML = catEntries.length
+      ? catEntries
+          .map(
+            ([cat, b]) => `
+            <tr>
+              <td><span class="cat-pill" style="background:${catColor(cat)}">${esc(cat)}</span></td>
+              <td class="num">${esc(b.records)}</td>
+              <td class="num"><strong>${esc(b.winners)}</strong></td>
+              <td class="num">${fmtNumberStr(b.gross)}</td>
+              <td class="num">${fmtNumberStr(b.discount)}</td>
+              <td class="num">${fmtNumberStr(b.net_cost)}</td>
+              <td class="num"><strong>${fmtNumberStr(b.payout)}</strong></td>
+            </tr>`
+          )
+          .join("")
+      : '<tr><td colspan="7" class="empty-cell">ไม่มีข้อมูลแยกประเภท</td></tr>';
+
+    // Audit records
+    const winnersOnly = $("filter-winners-only").checked;
+    const filtered = winnersOnly ? activeRecords.filter((r) => r.is_winner) : activeRecords;
+    const auditBody = $("calc-audit-tbody");
+    auditBody.innerHTML = filtered.length
+      ? filtered
+          .map(
+            (r) => `
+            <tr class="${r.is_winner ? "audit-winner-row" : ""}">
+              <td class="mono-input"><strong>${esc(r.number)}</strong></td>
+              <td>${esc(r.category)}</td>
+              <td class="muted-text">${esc(r.calculation_type)}</td>
+              <td class="num">${fmtNumberStr(r.base_amount)}</td>
+              <td class="num">${fmtNumberStr(r.discount_amount)}</td>
+              <td class="num">${fmtNumberStr(r.net_cost)}</td>
+              <td>
+                ${r.is_winner ? '<span class="badge-winner">ถูกรางวัล</span>' : '<span class="muted-text">-</span>'}
+                ${r.is_restricted ? `<span class="badge-restricted">อั้น x${esc(r.restricted_factor)}</span>` : ""}
+              </td>
+              <td class="mono-input" style="font-size:12px">${esc(r.formula_text)}</td>
+              <td class="num"><strong>${fmtNumberStr(r.payout_amount)}</strong></td>
+            </tr>`
+          )
+          .join("")
+      : '<tr><td colspan="9" class="empty-cell">ไม่มีรายการตามเงื่อนไขที่กรอง</td></tr>';
+  }
+
+  function initVerifyEvents() {
+    $("btn-verify-reload").addEventListener("click", () => {
+      if (state.activeSheetId) openSheet(state.activeSheetId, "verify");
+    });
+
+    $("btn-next-error").addEventListener("click", jumpToNextError);
+
+    $("verify-zones-container").addEventListener("input", (e) => {
+      const field = e.target.dataset.efield;
+      const eKey = e.target.dataset.ekey;
+      if (!field || !eKey || field === "is_blank") return;
+      const entry = findEntryByKey(eKey);
+      if (!entry) return;
+      entry[field] = e.target.value;
+      state.entriesDirty = true;
+      state.dirtyEntryKeys.add(eKey);
+      updateZoneHeaderLive(entry.zone_id);
+    });
+
+    $("verify-zones-container").addEventListener("change", (e) => {
+      const field = e.target.dataset.efield;
+      const eKey = e.target.dataset.ekey;
+      if (field !== "is_blank" || !eKey) return;
+      const entry = findEntryByKey(eKey);
+      if (!entry) return;
+      entry.is_blank = e.target.checked;
+      state.entriesDirty = true;
+      state.dirtyEntryKeys.add(eKey);
+      const tr = e.target.closest("tr");
+      if (tr) {
+        tr.classList.toggle("row-blank", entry.is_blank);
+        tr.querySelectorAll("input.verify-input").forEach((inp) => (inp.disabled = entry.is_blank));
+      }
+      updateZoneHeaderLive(entry.zone_id);
+    });
+
+    // Enter moves focus to next input cell
+    $("verify-zones-container").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.classList.contains("verify-input")) {
+        e.preventDefault();
+        const inputs = Array.from(
+          document.querySelectorAll("#verify-zones-container input.verify-input:not(:disabled)")
+        );
+        const curIdx = inputs.indexOf(e.target);
+        if (curIdx >= 0 && curIdx + 1 < inputs.length) {
+          inputs[curIdx + 1].focus();
+          inputs[curIdx + 1].select();
+        }
+      }
+    });
+
+    // Add manual row button
+    $("verify-zones-container").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-add-row-zone]");
+      if (!btn) return;
+      const zoneId = Number(btn.dataset.addRowZone);
+      const zone = state.activeZones.find((z) => z.id === zoneId);
+      if (!zone) return;
+      const existing = state.activeEntries.filter((x) => x.zone_id === zoneId);
+      const maxRow = existing.reduce((m, r) => Math.max(m, r.row_index || 0), -1);
+      const newEntry = {
+        id: null,
+        zone_id: zoneId,
+        row_index: maxRow + 1,
+        category: zone.category,
+        verified_number: "",
+        verified_price: "",
+        is_blank: false,
+        is_verified: true,
+        number_crop_url: null,
+        price_crop_url: null,
+      };
+      const key = getEntryClientKey(newEntry, state.activeEntries.length);
+      state.activeEntries.push(newEntry);
+      state.entriesDirty = true;
+      state.dirtyEntryKeys.add(key);
+      renderVerifyTab();
+      const focusInp = document.querySelector(`input[data-ekey="${CSS.escape(key)}"][data-efield="verified_number"]`);
+      if (focusInp) focusInp.focus();
+    });
+
+    $("btn-save-entries").addEventListener("click", async () => {
+      const btn = $("btn-save-entries");
+      btn.disabled = true;
+      try {
+        await saveDirtyEntries();
+        showToast("บันทึกตัวเลขและตรวจยอดรวมใหม่เรียบร้อยแล้ว", "ok");
+      } catch (err) {
+        showToast(`บันทึกตัวเลขไม่สำเร็จ: ${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("btn-verify-sheet").addEventListener("click", async () => {
+      const btn = $("btn-verify-sheet");
+      btn.disabled = true;
+      try {
+        await verifyCurrentSheet(false, "");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("btn-override-cancel").addEventListener("click", () => {
+      $("override-modal").classList.add("hidden");
+    });
+
+    $("btn-override-confirm").addEventListener("click", async () => {
+      const note = $("override-note-input").value.trim();
+      if (!note) {
+        showToast("กรุณาระบุเหตุผลในการบังคับยืนยัน", "warn");
+        return;
+      }
+      await verifyCurrentSheet(true, note);
+    });
+
+    $("btn-calculate-sheet").addEventListener("click", async () => {
+      const btn = $("btn-calculate-sheet");
+      btn.disabled = true;
+      try {
+        if (state.entriesDirty) {
+          await saveDirtyEntries();
+        }
+        const res = await apiFetch(`/api/sheets/${state.activeSheetId}/calculate`, {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        state.activeSheet = res.sheet;
+        state.activeCalcSummary = res.summary;
+        state.activeCalculations = (res.summary && res.summary.records) || [];
+        renderVerifyTab();
+        refreshSheets();
+        showToast(`คำนวณสำเร็จ! ถูกรางวัล ${res.summary.winning_records} ขา • เงินรางวัล ${fmtNumberStr(res.summary.total_payout)} บาท`, "ok", 5000);
+        $("calc-results-section").scrollIntoView({ behavior: "smooth", block: "start" });
+      } catch (err) {
+        showToast(`คำนวณไม่สำเร็จ: ${err.message}`, "err", 6000);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("filter-winners-only").addEventListener("change", renderCalculationSection);
+  }
+
+  // -------------------------------------------------------------------------
+  // TAB 4: DRAWS, WINNING NUMBERS, RESTRICTED & RULE SETS
+  // -------------------------------------------------------------------------
+  async function loadSelectedDrawDetail(drawId) {
+    if (!drawId) {
+      state.selectedDrawDetail = null;
+      $("settings-draw-status").textContent = "-";
+      $("settings-draw-status").className = "status-badge";
+      $("win-last3").value = "";
+      $("win-last2").value = "";
+      $("win-bottom2").value = "";
+      $("restricted-tbody").innerHTML = '<tr><td colspan="5" class="empty-cell">เลือกงวดด้านบนเพื่อดูเลขอั้น</td></tr>';
+      return;
+    }
+    try {
+      const detail = await apiFetch(`/api/draws/${drawId}`);
+      state.selectedDrawDetail = detail;
+      const st = $("settings-draw-status");
+      st.textContent = detail.status;
+      st.className = `status-badge status-${detail.status}`;
+      $("win-last3").value = detail.prize_1st_last3 || "";
+      $("win-last2").value = detail.prize_1st_last2 || "";
+      $("win-bottom2").value = detail.prize_bottom_2 || "";
+      renderRestrictedTable(detail.restricted_numbers || []);
+    } catch (err) {
+      showToast(`โหลดข้อมูลงวดไม่สำเร็จ: ${err.message}`, "err");
+    }
+  }
+
+  function renderRestrictedTable(rows) {
+    const tbody = $("restricted-tbody");
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">ยังไม่มีเลขอั้นในงวดนี้</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows
+      .map(
+        (r) => `
+        <tr>
+          <td>${esc(r.category)}</td>
+          <td class="mono-input"><strong>${esc(r.number)}</strong></td>
+          <td class="num">${esc(r.payout_factor)}</td>
+          <td class="muted-text">${esc(r.note || "-")}</td>
+          <td class="actions-col">
+            <button type="button" class="btn btn-danger-outline btn-xs" data-del-restricted="${r.id}">ลบ</button>
+          </td>
+        </tr>`
+      )
+      .join("");
+  }
+
+  function renderSettingsTab() {
+    const sel = $("settings-draw-select");
+    if (!state.selectedDrawId && state.draws.length) {
+      state.selectedDrawId = state.draws[0].id;
+    }
+    sel.innerHTML = drawOptionsHtml(state.selectedDrawId, "-- เลือกงวด --");
+    if (state.selectedDrawId) {
+      loadSelectedDrawDetail(state.selectedDrawId);
+    } else {
+      loadSelectedDrawDetail(null);
+    }
+  }
+
+  function renderRuleSetEditor() {
+    const sel = $("settings-rule-select");
+    sel.innerHTML = state.ruleSets
+      .map((r) => `<option value="${r.id}" ${r.id === state.selectedRuleId ? "selected" : ""}>${esc(r.name)} (v${r.version})${r.is_default ? " [ค่าเริ่มต้น]" : ""}</option>`)
+      .join("");
+    const rule = state.ruleSets.find((r) => r.id === state.selectedRuleId);
+    if (!rule) return;
+
+    $("settings-rule-version").textContent = `v${rule.version}`;
+    $("rule-name").value = rule.name;
+    $("rule-odd-split").value = rule.odd_split_mode || "DECIMAL";
+
+    const tbody = $("rules-categories-tbody");
+    tbody.innerHTML = Object.entries(rule.rules || {})
+      .map(([cat, cfg]) => {
+        const isSplit = String(cfg.match_mode || "").toUpperCase() === "LAST3_SPLIT_50_50";
+        const rateHtml = isSplit
+          ? `<div class="dual-rate-cell">
+               <label>ตรง <input type="text" data-rcat="${esc(cat)}" data-rfield="straight_payout_rate" value="${esc(cfg.straight_payout_rate ?? "500")}"></label>
+               <label>โต๊ด <input type="text" data-rcat="${esc(cat)}" data-rfield="rumble_payout_rate" value="${esc(cfg.rumble_payout_rate ?? "100")}"></label>
+             </div>`
+          : `<input type="text" data-rcat="${esc(cat)}" data-rfield="payout_rate" value="${esc(cfg.payout_rate ?? "0")}">`;
+        return `
+          <tr>
+            <td>
+              <span class="cat-pill" style="background:${catColor(cat)}">${esc(cat)}</span>
+              <div class="muted-text" style="font-size:11px">${esc(cfg.display_name || "")}</div>
+            </td>
+            <td class="num">${rateHtml}</td>
+            <td class="num">
+              <input type="text" data-rcat="${esc(cat)}" data-rfield="discount_pct" value="${esc(cfg.discount_pct ?? "0")}">
+            </td>
+          </tr>`;
+      })
+      .join("");
+  }
+
+  function initSettingsEvents() {
+    $("draw-create-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const date = $("new-draw-date").value;
+      const label = $("new-draw-label").value.trim();
+      if (!date) return;
+      try {
+        const created = await apiFetch("/api/draws", {
+          method: "POST",
+          body: JSON.stringify({ draw_date: date, label }),
+        });
+        state.selectedDrawId = created.id;
+        $("new-draw-label").value = "";
+        await refreshDraws();
+        renderSettingsTab();
+        showToast(`สร้างงวด ${created.draw_date} สำเร็จ`, "ok");
+      } catch (err) {
+        showToast(`สร้างงวดไม่สำเร็จ: ${err.message}`, "err");
+      }
+    });
+
+    $("settings-draw-select").addEventListener("change", (e) => {
+      state.selectedDrawId = e.target.value ? Number(e.target.value) : null;
+      loadSelectedDrawDetail(state.selectedDrawId);
+    });
+
+    $("winning-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state.selectedDrawId) {
+        showToast("กรุณาเลือกหรือสร้างงวดก่อน", "warn");
+        return;
+      }
+      try {
+        const updated = await apiFetch(`/api/draws/${state.selectedDrawId}/winning`, {
+          method: "PUT",
+          body: JSON.stringify({
+            prize_1st_last3: $("win-last3").value.trim() || null,
+            prize_1st_last2: $("win-last2").value.trim() || null,
+            prize_bottom_2: $("win-bottom2").value.trim() || null,
+          }),
+        });
+        state.selectedDrawDetail = updated;
+        $("win-last2").value = updated.prize_1st_last2 || "";
+        $("settings-draw-status").textContent = updated.status;
+        $("settings-draw-status").className = `status-badge status-${updated.status}`;
+        showToast("บันทึกผลรางวัลเรียบร้อยแล้ว", "ok");
+      } catch (err) {
+        showToast(`บันทึกผลรางวัลไม่สำเร็จ: ${err.message}`, "err");
+      }
+    });
+
+    $("restricted-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state.selectedDrawId) {
+        showToast("กรุณาเลือกงวดก่อนเพิ่มเลขอั้น", "warn");
+        return;
+      }
+      try {
+        await apiFetch(`/api/draws/${state.selectedDrawId}/restricted`, {
+          method: "POST",
+          body: JSON.stringify({
+            category: $("rest-category").value,
+            number: $("rest-number").value.trim(),
+            payout_factor: $("rest-factor").value.trim(),
+            note: $("rest-note").value.trim(),
+          }),
+        });
+        $("rest-number").value = "";
+        $("rest-note").value = "";
+        await loadSelectedDrawDetail(state.selectedDrawId);
+        showToast("เพิ่ม/อัปเดตเลขอั้นแล้ว", "ok");
+      } catch (err) {
+        showToast(`บันทึกเลขอั้นไม่สำเร็จ: ${err.message}`, "err");
+      }
+    });
+
+    $("restricted-tbody").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-del-restricted]");
+      if (!btn || !state.selectedDrawId) return;
+      const rid = Number(btn.dataset.delRestricted);
+      try {
+        await apiFetch(`/api/draws/${state.selectedDrawId}/restricted/${rid}`, { method: "DELETE" });
+        await loadSelectedDrawDetail(state.selectedDrawId);
+        showToast("ลบเลขอั้นเรียบร้อยแล้ว", "ok");
+      } catch (err) {
+        showToast(`ลบเลขอั้นไม่สำเร็จ: ${err.message}`, "err");
+      }
+    });
+
+    $("settings-rule-select").addEventListener("change", (e) => {
+      state.selectedRuleId = Number(e.target.value);
+      renderRuleSetEditor();
+    });
+
+    $("rule-edit-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const rule = state.ruleSets.find((r) => r.id === state.selectedRuleId);
+      if (!rule) return;
+
+      // Deep-clone existing rules to preserve aliases/digits/match_mode metadata
+      const nextRules = JSON.parse(JSON.stringify(rule.rules || {}));
+      document.querySelectorAll("#rules-categories-tbody input[data-rcat]").forEach((inp) => {
+        const cat = inp.dataset.rcat;
+        const field = inp.dataset.rfield;
+        if (nextRules[cat]) {
+          nextRules[cat][field] = inp.value.trim();
+        }
+      });
+
+      try {
+        const updated = await apiFetch(`/api/rules/${rule.id}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            name: $("rule-name").value.trim(),
+            odd_split_mode: $("rule-odd-split").value,
+            rules: nextRules,
+          }),
+        });
+        await refreshRuleSets();
+        state.selectedRuleId = updated.id;
+        renderRuleSetEditor();
+        showToast(`บันทึกกติกา "${updated.name}" (v${updated.version}) เรียบร้อยแล้ว`, "ok");
+      } catch (err) {
+        showToast(`บันทึกกติกาไม่สำเร็จ: ${err.message}`, "err");
+      }
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Global Keyboard Shortcuts
+  // -------------------------------------------------------------------------
+  function initGlobalEvents() {
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+    document.body.addEventListener("click", (e) => {
+      const goto = e.target.closest("[data-goto-tab]");
+      if (goto) switchTab(goto.dataset.gotoTab);
+    });
+
+    window.addEventListener("keydown", (e) => {
+      const tag = (e.target && e.target.tagName) || "";
+      const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable;
+
+      // F8 works anywhere in Verify tab (even inside an input!)
+      if (e.key === "F8" && state.activeTab === "verify") {
+        e.preventDefault();
+        jumpToNextError();
+        return;
+      }
+
+      if (isTyping) return;
+
+      if (state.activeTab === "mapper") {
+        if (CATEGORY_HOTKEYS[e.key]) {
+          e.preventDefault();
+          setBrushCategory(CATEGORY_HOTKEYS[e.key]);
+        } else if (e.key === "Delete" || e.key === "Backspace") {
+          if (state.mapper && state.mapper.deleteSelected()) {
+            e.preventDefault();
+          }
+        }
+      }
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Boot
+  // -------------------------------------------------------------------------
+  async function boot() {
+    initGlobalEvents();
+    initInboxEvents();
+    initMapperEvents();
+    initVerifyEvents();
+    initSettingsEvents();
+
+    // Default today's date in New Draw form
+    const today = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    $("new-draw-date").value = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
+
+    await Promise.all([loadSystemInfo(), refreshDraws(), refreshRuleSets(), refreshSheets()]);
+    renderMapperVisibility();
+    renderVerifyVisibility();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
+})();

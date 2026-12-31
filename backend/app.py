@@ -1,0 +1,953 @@
+"""FastAPI application for the Lotto Sheet OCR & Calculation System."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import tempfile
+from contextlib import asynccontextmanager
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import openpyxl
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import config
+from .calculator import (
+    DEFAULT_THAI_RULES,
+    RestrictedRule,
+    VALID_ODD_SPLIT_MODES,
+    WinningNumbers,
+    calculate_sheet,
+    fmt_money,
+    normalize_decimal,
+    resolve_category_rule,
+    to_decimal,
+    validate_sheet_checksums,
+)
+from .database import Database
+from .image_ops import detect_grid, slice_zone_rows
+from .inbox_watcher import InboxWatcher, import_image_file
+from .ocr_engine import OCREngineUnavailableError, get_ocr_engine, list_ocr_engines
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Request Models
+# ---------------------------------------------------------------------------
+class DrawCreateRequest(BaseModel):
+    draw_date: str = Field(..., min_length=4)
+    label: str = ""
+
+
+class WinningUpdateRequest(BaseModel):
+    prize_1st_last3: str | None = None
+    prize_1st_last2: str | None = None
+    prize_bottom_2: str | None = None
+
+
+class RestrictedUpsertRequest(BaseModel):
+    category: str = "*"
+    number: str = Field(..., min_length=1)
+    payout_factor: str = "0.5"
+    custom_payout_rate: str | None = None
+    note: str = ""
+
+
+class RuleSetCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    rules: dict[str, dict[str, Any]] = Field(default_factory=lambda: dict(DEFAULT_THAI_RULES))
+    odd_split_mode: str = "DECIMAL"
+    is_default: bool = False
+    description: str = ""
+
+
+class RuleSetUpdateRequest(BaseModel):
+    name: str | None = None
+    rules: dict[str, dict[str, Any]] | None = None
+    odd_split_mode: str | None = None
+    is_default: bool | None = None
+    description: str | None = None
+
+
+class SheetPatchRequest(BaseModel):
+    customer_name: str | None = None
+    draw_period_id: int | None = None
+    rule_set_id: int | None = None
+    grand_total: int | None = None
+
+
+class ZoneItem(BaseModel):
+    zone_order: int | None = None
+    label: str = ""
+    category: str = Field(..., min_length=1)
+    x: float = Field(..., ge=0.0, le=1.0)
+    y: float = Field(..., ge=0.0, le=1.0)
+    w: float = Field(..., gt=0.0, le=1.0)
+    h: float = Field(..., gt=0.0, le=1.0)
+    split_ratio: float = Field(default=0.55, gt=0.05, lt=0.95)
+    expected_subtotal: int | None = None
+    row_count_hint: int | None = None
+    mode: str = "FREEHAND"
+
+
+class ZonesSaveRequest(BaseModel):
+    zones: list[ZoneItem]
+
+
+class OCRRunRequest(BaseModel):
+    engine: str = config.DEFAULT_OCR_ENGINE
+    skip_blank: bool = True
+    ink_threshold: float = 0.008
+
+
+class EntryUpdateItem(BaseModel):
+    id: int | None = None
+    zone_id: int | None = None
+    row_index: int | None = None
+    category: str | None = None
+    verified_number: str | None = None
+    verified_price: int | str | None = None
+    is_blank: bool | None = None
+    is_verified: bool | None = None
+
+
+class EntriesBatchUpdateRequest(BaseModel):
+    entries: list[EntryUpdateItem]
+
+
+class VerifySheetRequest(BaseModel):
+    force: bool = False
+    override_note: str = ""
+
+
+class CalculateSheetRequest(BaseModel):
+    rule_set_id: int | None = None
+    draw_period_id: int | None = None
+    odd_split_mode: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Serialization Helpers
+# ---------------------------------------------------------------------------
+def _decorate_sheet(sheet: dict[str, Any]) -> dict[str, Any]:
+    out = dict(sheet)
+    rel_preview = config.to_public_relative_path(out.get("preview_path"), config.PREVIEWS_DIR)
+    out["preview_url"] = f"/previews/{rel_preview}" if rel_preview else None
+    if out.get("raw_ocr_json"):
+        try:
+            out["raw_ocr"] = json.loads(out["raw_ocr_json"])
+        except json.JSONDecodeError:
+            out["raw_ocr"] = None
+    else:
+        out["raw_ocr"] = None
+    return out
+
+
+def _decorate_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    out = dict(entry)
+    rel_num = config.to_public_relative_path(out.get("number_crop_path"), config.CROPS_DIR)
+    rel_price = config.to_public_relative_path(out.get("price_crop_path"), config.CROPS_DIR)
+    out["number_crop_url"] = f"/crops/{rel_num}" if rel_num else None
+    out["price_crop_url"] = f"/crops/{rel_price}" if rel_price else None
+    return out
+
+
+def _get_rules_for_sheet(db: Database, sheet: dict[str, Any], override_rule_set_id: int | None = None) -> dict[str, Any]:
+    rid = override_rule_set_id if override_rule_set_id is not None else sheet.get("rule_set_id")
+    rule_set = db.get_rule_set(rid) or db.get_rule_set(None)
+    if rule_set is None:
+        raise HTTPException(status_code=500, detail="No rule set configured in database.")
+    return rule_set
+
+
+# ---------------------------------------------------------------------------
+# App Factory (enables clean isolated pytest instances)
+# ---------------------------------------------------------------------------
+def create_app(
+    *,
+    db_path: Path | None = None,
+    enable_watcher: bool | None = None,
+) -> FastAPI:
+    config.ensure_directories()
+    active_db_path = db_path if db_path is not None else config.DB_PATH
+    db = Database(active_db_path)
+    watcher = InboxWatcher(
+        db,
+        inbox_dir=config.INBOX_DIR,
+        sheets_dir=config.SHEETS_DIR,
+        previews_dir=config.PREVIEWS_DIR,
+        poll_interval=config.INBOX_POLL_INTERVAL_SECONDS,
+    )
+    should_watch = (not config.DISABLE_INBOX_WATCHER) if enable_watcher is None else enable_watcher
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        config.ensure_directories()
+        db.init_db()
+        if should_watch:
+            watcher.start()
+        try:
+            yield
+        finally:
+            if should_watch:
+                watcher.stop()
+
+    app = FastAPI(
+        title="Lotto Sheet OCR & Calculation System",
+        version="0.2.0",
+        description="Local LAN offline OCR, checksum verification, and immutable Thai lottery calculation API.",
+        lifespan=lifespan,
+    )
+    app.state.db = db
+    app.state.watcher = watcher
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # Static mounts for lightweight Notebook previews, cell crops, and frontend UI
+    app.mount("/previews", StaticFiles(directory=str(config.PREVIEWS_DIR)), name="previews")
+    app.mount("/crops", StaticFiles(directory=str(config.CROPS_DIR)), name="crops")
+    if config.FRONTEND_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(config.FRONTEND_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def root() -> Any:
+        index_file = config.FRONTEND_DIR / "index.html"
+        if index_file.exists():
+            return FileResponse(str(index_file))
+        return {"message": "Lotto Sheet OCR API is running. Visit /docs for endpoints."}
+
+    # ------------------------------------------------------------------
+    # Health & System Info
+    # ------------------------------------------------------------------
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "version": app.version}
+
+    @app.get("/api/system/info")
+    def system_info() -> dict[str, Any]:
+        lan_ip = config.get_local_lan_ip()
+        default_rule = db.get_rule_set(None)
+        return {
+            "lan_ip": lan_ip,
+            "port": config.PORT,
+            "lan_url": f"http://{lan_ip}:{config.PORT}",
+            "default_ocr_engine": config.DEFAULT_OCR_ENGINE,
+            "ollama_url": config.OLLAMA_BASE_URL,
+            "ollama_model": config.OLLAMA_MODEL,
+            "ocr_engines": list_ocr_engines(),
+            "default_rule_set_id": default_rule["id"] if default_rule else None,
+            "directories": {
+                "inbox": str(config.INBOX_DIR),
+                "sheets": str(config.SHEETS_DIR),
+                "previews": str(config.PREVIEWS_DIR),
+                "crops": str(config.CROPS_DIR),
+                "db": str(db.db_path),
+            },
+        }
+
+    @app.post("/api/inbox/scan")
+    def trigger_inbox_scan() -> dict[str, Any]:
+        imported = watcher.scan_inbox_once()
+        return {"imported_count": len(imported), "sheets": [_decorate_sheet(s) for s in imported]}
+
+    # ------------------------------------------------------------------
+    # Draw Periods & Restricted Numbers (เลขอั้น)
+    # ------------------------------------------------------------------
+    @app.get("/api/draws")
+    def list_draws() -> list[dict[str, Any]]:
+        return db.list_draws()
+
+    @app.post("/api/draws", status_code=201)
+    def create_draw(payload: DrawCreateRequest) -> dict[str, Any]:
+        try:
+            return db.create_draw(payload.draw_date, payload.label)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Could not create draw period: {exc}") from exc
+
+    @app.get("/api/draws/{draw_id}")
+    def get_draw(draw_id: int) -> dict[str, Any]:
+        draw = db.get_draw(draw_id)
+        if draw is None:
+            raise HTTPException(status_code=404, detail="Draw period not found.")
+        return draw
+
+    @app.put("/api/draws/{draw_id}/winning")
+    def set_draw_winning(draw_id: int, payload: WinningUpdateRequest) -> dict[str, Any]:
+        for field_name, val, expected_len in (
+            ("prize_1st_last3", payload.prize_1st_last3, 3),
+            ("prize_1st_last2", payload.prize_1st_last2, 2),
+            ("prize_bottom_2", payload.prize_bottom_2, 2),
+        ):
+            if val is not None and val != "":
+                if not val.isdigit() or len(val) != expected_len:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"{field_name} must be exactly {expected_len} digits.",
+                    )
+        updated = db.set_draw_winning(
+            draw_id,
+            prize_1st_last3=payload.prize_1st_last3,
+            prize_1st_last2=payload.prize_1st_last2,
+            prize_bottom_2=payload.prize_bottom_2,
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Draw period not found.")
+        return updated
+
+    @app.get("/api/draws/{draw_id}/restricted")
+    def list_restricted(draw_id: int) -> list[dict[str, Any]]:
+        if db.get_draw(draw_id) is None:
+            raise HTTPException(status_code=404, detail="Draw period not found.")
+        return db.list_restricted(draw_id)
+
+    @app.post("/api/draws/{draw_id}/restricted", status_code=201)
+    def add_restricted(draw_id: int, payload: RestrictedUpsertRequest) -> dict[str, Any]:
+        if db.get_draw(draw_id) is None:
+            raise HTTPException(status_code=404, detail="Draw period not found.")
+        if not payload.number.isdigit():
+            raise HTTPException(status_code=400, detail="Restricted number must contain digits only.")
+        try:
+            factor = str(normalize_decimal(to_decimal(payload.payout_factor)))
+            custom = (
+                str(normalize_decimal(to_decimal(payload.custom_payout_rate)))
+                if payload.custom_payout_rate not in (None, "")
+                else None
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return db.upsert_restricted(
+            draw_id,
+            category=payload.category,
+            number=payload.number,
+            payout_factor=factor,
+            custom_payout_rate=custom,
+            note=payload.note,
+        )
+
+    @app.delete("/api/draws/{draw_id}/restricted/{restricted_id}")
+    def delete_restricted(draw_id: int, restricted_id: int) -> dict[str, Any]:
+        if not db.delete_restricted(draw_id, restricted_id):
+            raise HTTPException(status_code=404, detail="Restricted number entry not found.")
+        return {"deleted": True, "id": restricted_id}
+
+    # ------------------------------------------------------------------
+    # Rule Sets
+    # ------------------------------------------------------------------
+    @app.get("/api/rules")
+    def list_rules() -> list[dict[str, Any]]:
+        return db.list_rule_sets()
+
+    @app.get("/api/rules/{rule_set_id}")
+    def get_rule(rule_set_id: int) -> dict[str, Any]:
+        rule = db.get_rule_set(rule_set_id)
+        if rule is None:
+            raise HTTPException(status_code=404, detail="Rule set not found.")
+        return rule
+
+    @app.post("/api/rules", status_code=201)
+    def create_rule(payload: RuleSetCreateRequest) -> dict[str, Any]:
+        if payload.odd_split_mode.upper() not in VALID_ODD_SPLIT_MODES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"odd_split_mode must be one of {VALID_ODD_SPLIT_MODES}",
+            )
+        return db.create_rule_set(
+            name=payload.name,
+            rules=payload.rules,
+            odd_split_mode=payload.odd_split_mode,
+            is_default=payload.is_default,
+            description=payload.description,
+        )
+
+    @app.put("/api/rules/{rule_set_id}")
+    def update_rule(rule_set_id: int, payload: RuleSetUpdateRequest) -> dict[str, Any]:
+        if payload.odd_split_mode and payload.odd_split_mode.upper() not in VALID_ODD_SPLIT_MODES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"odd_split_mode must be one of {VALID_ODD_SPLIT_MODES}",
+            )
+        updated = db.update_rule_set(
+            rule_set_id,
+            name=payload.name,
+            rules=payload.rules,
+            odd_split_mode=payload.odd_split_mode,
+            is_default=payload.is_default,
+            description=payload.description,
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Rule set not found.")
+        return updated
+
+    # ------------------------------------------------------------------
+    # Sheets & Upload
+    # ------------------------------------------------------------------
+    @app.get("/api/sheets")
+    def list_sheets(status: str | None = Query(default=None)) -> list[dict[str, Any]]:
+        return [_decorate_sheet(s) for s in db.list_sheets(status=status)]
+
+    @app.post("/api/sheets/upload", status_code=201)
+    async def upload_sheet(
+        file: UploadFile = File(...),
+        customer_name: str = Form(default=""),
+        draw_period_id: int | None = Form(default=None),
+        grand_total: int | None = Form(default=None),
+    ) -> dict[str, Any]:
+        filename = file.filename or "sheet.jpg"
+        ext = Path(filename).suffix.lower()
+        if ext not in config.SUPPORTED_IMAGE_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file extension {ext!r}. Allowed: {sorted(config.SUPPORTED_IMAGE_EXTENSIONS)}",
+            )
+        content = await file.read()
+        if not content:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+            tmp.write(content)
+            tmp_path = Path(tmp.name)
+
+        try:
+            sheet = import_image_file(
+                tmp_path,
+                db=db,
+                sheets_dir=config.SHEETS_DIR,
+                previews_dir=config.PREVIEWS_DIR,
+                original_filename=filename,
+                customer_name=customer_name,
+                draw_period_id=draw_period_id,
+                remove_source=True,
+            )
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+        if grand_total is not None:
+            updated = db.update_sheet(sheet["id"], grand_total=grand_total)
+            if updated:
+                sheet = updated
+        return _decorate_sheet(sheet)
+
+    @app.get("/api/sheets/{sheet_id}")
+    def get_sheet_detail(sheet_id: int) -> dict[str, Any]:
+        sheet = db.get_sheet(sheet_id)
+        if sheet is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        zones = db.list_zones(sheet_id)
+        entries = [_decorate_entry(e) for e in db.list_entries(sheet_id)]
+        rule_set = _get_rules_for_sheet(db, sheet)
+        checksums = validate_sheet_checksums(
+            zones, entries, sheet.get("grand_total"), rules_map=rule_set["rules"]
+        )
+        latest_calcs = db.list_calculation_records(sheet_id, latest_only=True)
+        return {
+            "sheet": _decorate_sheet(sheet),
+            "zones": zones,
+            "entries": entries,
+            "checksums": checksums,
+            "rule_set": rule_set,
+            "latest_calculations": latest_calcs,
+        }
+
+    @app.patch("/api/sheets/{sheet_id}")
+    def patch_sheet(sheet_id: int, payload: SheetPatchRequest) -> dict[str, Any]:
+        sheet = db.get_sheet(sheet_id)
+        if sheet is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        updates = payload.model_dump(exclude_unset=True)
+        updated = db.update_sheet(sheet_id, **updates)
+        assert updated is not None
+        return _decorate_sheet(updated)
+
+    # ------------------------------------------------------------------
+    # Grid Detection & Interactive Zone Mapping
+    # ------------------------------------------------------------------
+    @app.get("/api/sheets/{sheet_id}/grid")
+    def get_sheet_grid(sheet_id: int) -> dict[str, Any]:
+        sheet = db.get_sheet(sheet_id)
+        if sheet is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        img_path = Path(sheet["stored_path"])
+        if not img_path.exists():
+            raise HTTPException(status_code=404, detail="Stored sheet image file is missing.")
+        return detect_grid(img_path)
+
+    @app.get("/api/sheets/{sheet_id}/zones")
+    def get_zones(sheet_id: int) -> list[dict[str, Any]]:
+        if db.get_sheet(sheet_id) is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        return db.list_zones(sheet_id)
+
+    @app.post("/api/sheets/{sheet_id}/zones")
+    def save_zones(sheet_id: int, payload: ZonesSaveRequest) -> dict[str, Any]:
+        sheet = db.get_sheet(sheet_id)
+        if sheet is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        rule_set = _get_rules_for_sheet(db, sheet)
+        zone_dicts: list[dict[str, Any]] = []
+        for idx, item in enumerate(payload.zones):
+            canonical, cfg = resolve_category_rule(item.category, rule_set["rules"])
+            if cfg is None or canonical is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unknown category {item.category!r} for rule set '{rule_set['name']}'.",
+                )
+            d = item.model_dump()
+            d["zone_order"] = item.zone_order if item.zone_order is not None else idx
+            d["category"] = canonical
+            zone_dicts.append(d)
+        saved = db.replace_zones(sheet_id, zone_dicts)
+        return {"sheet_id": sheet_id, "zones": saved}
+
+    @app.post("/api/sheets/{sheet_id}/zones/copy-from/{source_sheet_id}")
+    def copy_zones_from_sheet(sheet_id: int, source_sheet_id: int) -> dict[str, Any]:
+        if db.get_sheet(sheet_id) is None or db.get_sheet(source_sheet_id) is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        src_zones = db.list_zones(source_sheet_id)
+        copied = [
+            {
+                "zone_order": z["zone_order"],
+                "label": z["label"],
+                "category": z["category"],
+                "x": z["x"],
+                "y": z["y"],
+                "w": z["w"],
+                "h": z["h"],
+                "split_ratio": z["split_ratio"],
+                "expected_subtotal": None,  # Reset subtotals for the new sheet
+                "row_count_hint": z["row_count_hint"],
+                "mode": z["mode"],
+            }
+            for z in src_zones
+        ]
+        saved = db.replace_zones(sheet_id, copied)
+        return {"sheet_id": sheet_id, "copied_from": source_sheet_id, "zones": saved}
+
+    # ------------------------------------------------------------------
+    # Local OCR Execution
+    # ------------------------------------------------------------------
+    @app.post("/api/sheets/{sheet_id}/ocr")
+    def run_sheet_ocr(sheet_id: int, payload: OCRRunRequest) -> dict[str, Any]:
+        sheet = db.get_sheet(sheet_id)
+        if sheet is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        zones = db.list_zones(sheet_id)
+        if not zones:
+            raise HTTPException(status_code=400, detail="Define at least one category zone before running OCR.")
+        img_path = Path(sheet["stored_path"])
+        if not img_path.exists():
+            raise HTTPException(status_code=404, detail="Stored sheet image file is missing.")
+
+        try:
+            engine = get_ocr_engine(payload.engine)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        available, status_msg = engine.is_available()
+        if not available:
+            raise HTTPException(status_code=503, detail=status_msg)
+
+        rule_set = _get_rules_for_sheet(db, sheet)
+        new_entries: list[dict[str, Any]] = []
+        raw_log: dict[str, Any] = {"engine": engine.name, "zones": []}
+
+        try:
+            for z in zones:
+                sliced_rows = slice_zone_rows(
+                    img_path,
+                    z,
+                    config.CROPS_DIR,
+                    sheet_id=sheet_id,
+                    zone_id=z["id"],
+                    skip_blank=payload.skip_blank,
+                    ink_threshold=payload.ink_threshold,
+                )
+                zone_raw_rows: list[dict[str, Any]] = []
+                for row in sliced_rows:
+                    num_res, price_res = engine.recognize_zone_pair(
+                        row["number_crop_path"], row["price_crop_path"]
+                    )
+                    avg_conf = ((num_res.confidence + price_res.confidence) / Decimal("2")).quantize(
+                        Decimal("0.0001")
+                    )
+                    verified_price_int: int | None = None
+                    if price_res.text and price_res.text.isdigit():
+                        verified_price_int = int(price_res.text)
+
+                    flags: list[str] = []
+                    _, cfg = resolve_category_rule(z["category"], rule_set["rules"])
+                    if cfg and len(num_res.text) != int(cfg.get("digits", 0)):
+                        flags.append(
+                            f"DIGIT_LENGTH_MISMATCH:expected_{cfg.get('digits')}_got_{len(num_res.text)}"
+                        )
+                    if verified_price_int is None or verified_price_int <= 0:
+                        flags.append("MISSING_OR_INVALID_PRICE")
+
+                    new_entries.append(
+                        {
+                            "zone_id": z["id"],
+                            "row_index": row["row_index"],
+                            "category": z["category"],
+                            "raw_ocr_number": num_res.raw_text,
+                            "raw_ocr_price": price_res.raw_text,
+                            "ocr_confidence": str(avg_conf),
+                            "verified_number": num_res.text,
+                            "verified_price": verified_price_int,
+                            "number_crop_path": row["number_crop_path"],
+                            "price_crop_path": row["price_crop_path"],
+                            "is_blank": False,
+                            "is_verified": False,
+                            "flags": flags,
+                        }
+                    )
+                    zone_raw_rows.append(
+                        {
+                            "row_index": row["row_index"],
+                            "raw_number": num_res.raw_text,
+                            "clean_number": num_res.text,
+                            "raw_price": price_res.raw_text,
+                            "clean_price": price_res.text,
+                            "confidence": str(avg_conf),
+                        }
+                    )
+                raw_log["zones"].append(
+                    {"zone_id": z["id"], "category": z["category"], "rows": zone_raw_rows}
+                )
+        except OCREngineUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        saved_entries = db.replace_entries(sheet_id, new_entries)
+        updated_sheet = db.update_sheet(
+            sheet_id,
+            ocr_engine=engine.name,
+            raw_ocr_json=json.dumps(raw_log, ensure_ascii=False),
+            status="OCR_DONE",
+        )
+        checksums = validate_sheet_checksums(
+            zones, saved_entries, (updated_sheet or sheet).get("grand_total"), rules_map=rule_set["rules"]
+        )
+        return {
+            "sheet": _decorate_sheet(updated_sheet or sheet),
+            "engine": engine.name,
+            "entry_count": len(saved_entries),
+            "entries": [_decorate_entry(e) for e in saved_entries],
+            "checksums": checksums,
+        }
+
+    # ------------------------------------------------------------------
+    # Entries & Verification
+    # ------------------------------------------------------------------
+    @app.get("/api/sheets/{sheet_id}/entries")
+    def get_entries(sheet_id: int) -> dict[str, Any]:
+        sheet = db.get_sheet(sheet_id)
+        if sheet is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        zones = db.list_zones(sheet_id)
+        entries = db.list_entries(sheet_id)
+        rule_set = _get_rules_for_sheet(db, sheet)
+        checksums = validate_sheet_checksums(
+            zones, entries, sheet.get("grand_total"), rules_map=rule_set["rules"]
+        )
+        return {
+            "entries": [_decorate_entry(e) for e in entries],
+            "checksums": checksums,
+        }
+
+    @app.put("/api/sheets/{sheet_id}/entries")
+    def update_entries(sheet_id: int, payload: EntriesBatchUpdateRequest) -> dict[str, Any]:
+        sheet = db.get_sheet(sheet_id)
+        if sheet is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        zones = db.list_zones(sheet_id)
+        updates = [item.model_dump(exclude_unset=True) for item in payload.entries]
+        for u in updates:
+            if u.get("id") is None and (u.get("zone_id") is None or not u.get("category")):
+                raise HTTPException(
+                    status_code=400,
+                    detail="New manual entries require both zone_id and category.",
+                )
+        updated_entries = db.update_entries_batch(sheet_id, updates)
+        rule_set = _get_rules_for_sheet(db, sheet)
+        checksums = validate_sheet_checksums(
+            zones, updated_entries, sheet.get("grand_total"), rules_map=rule_set["rules"]
+        )
+        return {
+            "entries": [_decorate_entry(e) for e in updated_entries],
+            "checksums": checksums,
+        }
+
+    @app.post("/api/sheets/{sheet_id}/verify")
+    def verify_sheet(sheet_id: int, payload: VerifySheetRequest) -> dict[str, Any]:
+        sheet = db.get_sheet(sheet_id)
+        if sheet is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        zones = db.list_zones(sheet_id)
+        entries = db.list_entries(sheet_id)
+        rule_set = _get_rules_for_sheet(db, sheet)
+        checksums = validate_sheet_checksums(
+            zones, entries, sheet.get("grand_total"), rules_map=rule_set["rules"]
+        )
+        if not checksums["is_valid"]:
+            if not (payload.force and payload.override_note.strip()):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "message": "Checksum validation failed. Fix errors or set force=true with an override_note.",
+                        "checksums": checksums,
+                    },
+                )
+        updated = db.update_sheet(
+            sheet_id,
+            status="VERIFIED",
+            override_note=payload.override_note.strip() or None,
+        )
+        return {"sheet": _decorate_sheet(updated or sheet), "checksums": checksums}
+
+    # ------------------------------------------------------------------
+    # Calculation & Immutable Audit Log
+    # ------------------------------------------------------------------
+    @app.post("/api/sheets/{sheet_id}/calculate")
+    def calculate_sheet_endpoint(
+        sheet_id: int, payload: CalculateSheetRequest | None = None
+    ) -> dict[str, Any]:
+        sheet = db.get_sheet(sheet_id)
+        if sheet is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        req = payload or CalculateSheetRequest()
+        rule_set = _get_rules_for_sheet(db, sheet, override_rule_set_id=req.rule_set_id)
+        split_mode = (req.odd_split_mode or rule_set["odd_split_mode"]).upper()
+        if split_mode not in VALID_ODD_SPLIT_MODES:
+            raise HTTPException(status_code=400, detail=f"Invalid odd_split_mode: {split_mode}")
+
+        draw_id = req.draw_period_id if req.draw_period_id is not None else sheet.get("draw_period_id")
+        winning: WinningNumbers | None = None
+        restricted_rules: list[RestrictedRule] = []
+        if draw_id is not None:
+            draw = db.get_draw(draw_id)
+            if draw is None:
+                raise HTTPException(status_code=404, detail=f"Draw period {draw_id} not found.")
+            if any(draw.get(k) for k in ("prize_1st_last3", "prize_1st_last2", "prize_bottom_2")):
+                winning = WinningNumbers(
+                    prize_1st_last3=draw.get("prize_1st_last3"),
+                    prize_1st_last2=draw.get("prize_1st_last2"),
+                    prize_bottom_2=draw.get("prize_bottom_2"),
+                )
+            restricted_rules = [RestrictedRule.from_dict(r) for r in draw.get("restricted_numbers", [])]
+
+        entries = db.list_entries(sheet_id)
+        if not entries:
+            raise HTTPException(status_code=400, detail="Sheet has no entries to calculate.")
+
+        try:
+            summary = calculate_sheet(
+                entries=entries,
+                rules_map=rule_set["rules"],
+                winning=winning,
+                restricted_numbers=restricted_rules,
+                odd_split_mode=split_mode,
+                rule_set_id=rule_set["id"],
+                rule_set_meta={"id": rule_set["id"], "name": rule_set["name"], "version": rule_set["version"]},
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        batch_id = db.append_calculation_records(
+            sheet_id=sheet_id,
+            draw_period_id=draw_id,
+            records=summary.records,
+        )
+        updated_sheet = db.update_sheet(sheet_id, status="CALCULATED")
+        return {
+            "batch_id": batch_id,
+            "sheet": _decorate_sheet(updated_sheet or sheet),
+            "rule_set": {"id": rule_set["id"], "name": rule_set["name"], "version": rule_set["version"]},
+            "draw_period_id": draw_id,
+            "summary": summary.to_dict(),
+        }
+
+    @app.get("/api/sheets/{sheet_id}/calculations")
+    def get_sheet_calculations(
+        sheet_id: int, latest_only: bool = Query(default=False)
+    ) -> list[dict[str, Any]]:
+        if db.get_sheet(sheet_id) is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        return db.list_calculation_records(sheet_id, latest_only=latest_only)
+
+    # ------------------------------------------------------------------
+    # Export (CSV with UTF-8 BOM & XLSX)
+    # ------------------------------------------------------------------
+    @app.get("/api/sheets/{sheet_id}/export/csv")
+    def export_csv(sheet_id: int) -> StreamingResponse:
+        sheet = db.get_sheet(sheet_id)
+        if sheet is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        calcs = db.list_calculation_records(sheet_id, latest_only=True)
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "Record ID",
+                "Batch ID",
+                "Category",
+                "Number",
+                "Calculation Type",
+                "Base Amount",
+                "Discount %",
+                "Discount Amount",
+                "Net Cost",
+                "Multiplier",
+                "Restricted",
+                "Winner",
+                "Formula",
+                "Payout",
+                "Calculated At",
+            ]
+        )
+        if calcs:
+            for c in calcs:
+                writer.writerow(
+                    [
+                        c["id"],
+                        c["batch_id"],
+                        c["category"],
+                        c["number"],
+                        c["calculation_type"],
+                        c["base_amount"],
+                        c["discount_pct"],
+                        c["discount_amount"],
+                        c["net_cost"],
+                        c["multiplier"],
+                        "YES" if c["is_restricted"] else "NO",
+                        "YES" if c["is_winner"] else "NO",
+                        c["formula_text"],
+                        c["payout_amount"],
+                        c["calculated_at"],
+                    ]
+                )
+        else:
+            for e in db.list_entries(sheet_id):
+                if e["is_blank"]:
+                    continue
+                writer.writerow(
+                    [
+                        e["id"],
+                        "",
+                        e["category"],
+                        e["verified_number"] or "",
+                        "UNVERIFIED_OR_UNCALCULATED",
+                        e["verified_price"] if e["verified_price"] is not None else "",
+                        "",
+                        "",
+                        "",
+                        "",
+                        "",
+                        "",
+                        "",
+                        "",
+                        e["updated_at"],
+                    ]
+                )
+
+        # UTF-8 with BOM so Excel on Windows renders Thai text correctly
+        encoded = ("\ufeff" + buf.getvalue()).encode("utf-8")
+        filename = f"sheet_{sheet_id}_export.csv"
+        return StreamingResponse(
+            io.BytesIO(encoded),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.get("/api/sheets/{sheet_id}/export/xlsx")
+    def export_xlsx(sheet_id: int) -> StreamingResponse:
+        sheet = db.get_sheet(sheet_id)
+        if sheet is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        calcs = db.list_calculation_records(sheet_id, latest_only=True)
+
+        wb = openpyxl.Workbook()
+        ws_sum = wb.active
+        ws_sum.title = "Summary"
+        ws_sum.append(["Field", "Value"])
+        ws_sum.append(["Sheet ID", sheet["id"]])
+        ws_sum.append(["Customer", sheet["customer_name"]])
+        ws_sum.append(["Original File", sheet["original_filename"]])
+        ws_sum.append(["Status", sheet["status"]])
+        ws_sum.append(["OCR Engine", sheet["ocr_engine"] or ""])
+        ws_sum.append(["Sheet Grand Total (Box)", sheet["grand_total"] if sheet["grand_total"] is not None else ""])
+
+        if calcs:
+            total_gross = sum((to_decimal(c["base_amount"]) for c in calcs), Decimal("0"))
+            total_disc = sum((to_decimal(c["discount_amount"]) for c in calcs), Decimal("0"))
+            total_net = sum((to_decimal(c["net_cost"]) for c in calcs), Decimal("0"))
+            total_payout = sum((to_decimal(c["payout_amount"]) for c in calcs), Decimal("0"))
+            ws_sum.append(["Total Gross", str(normalize_decimal(total_gross))])
+            ws_sum.append(["Total Discount", str(normalize_decimal(total_disc))])
+            ws_sum.append(["Total Net Cost", str(normalize_decimal(total_net))])
+            ws_sum.append(["Total Payout", str(normalize_decimal(total_payout))])
+            ws_sum.append(["Customer Net (Payout - Cost)", str(normalize_decimal(total_payout - total_net))])
+            ws_sum.append(["Formatted Payout", fmt_money(total_payout)])
+
+        ws_audit = wb.create_sheet("Audit Records")
+        ws_audit.append(
+            [
+                "Category",
+                "Number",
+                "Calc Type",
+                "Base Amount",
+                "Discount %",
+                "Discount Amount",
+                "Net Cost",
+                "Multiplier",
+                "Restricted",
+                "Winner",
+                "Formula",
+                "Payout",
+                "Calculated At",
+            ]
+        )
+        for c in calcs:
+            ws_audit.append(
+                [
+                    c["category"],
+                    c["number"],
+                    c["calculation_type"],
+                    c["base_amount"],
+                    c["discount_pct"],
+                    c["discount_amount"],
+                    c["net_cost"],
+                    c["multiplier"],
+                    "YES" if c["is_restricted"] else "NO",
+                    "YES" if c["is_winner"] else "NO",
+                    c["formula_text"],
+                    c["payout_amount"],
+                    c["calculated_at"],
+                ]
+            )
+
+        out = io.BytesIO()
+        wb.save(out)
+        out.seek(0)
+        filename = f"sheet_{sheet_id}_export.xlsx"
+        return StreamingResponse(
+            out,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    return app
+
+
+app = create_app()

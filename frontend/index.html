@@ -1,0 +1,602 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ระบบอ่านโพยหวย &amp; คำนวณยอด (Lotto Sheet OCR)</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <!-- Top Navigation Bar -->
+  <header class="topbar">
+    <div class="topbar-brand">
+      <div class="brand-logo" aria-hidden="true">หวย</div>
+      <div>
+        <div class="brand-title">ระบบอ่านโพยหวย &amp; คำนวณยอด</div>
+        <div class="brand-subtitle">Local Offline OCR &bull; Zero-Error Checksum</div>
+      </div>
+    </div>
+
+    <div class="topbar-status" id="system-status-bar">
+      <span class="status-pill status-neutral" id="pill-lan-url" title="LAN URL สำหรับเปิดจากโน้ตบุ๊ก">LAN: กำลังโหลด...</span>
+      <span class="status-pill status-neutral" id="pill-ocr-status" title="สถานะเครื่องมือ OCR">OCR: กำลังตรวจสอบ...</span>
+    </div>
+  </header>
+
+  <nav class="tabbar" role="tablist" aria-label="เมนูหลัก">
+    <button type="button" class="tab-btn active" data-tab="inbox" role="tab" aria-selected="true">
+      1. คิวแผ่นหวย <span class="tab-sub">(Inbox)</span>
+    </button>
+    <button type="button" class="tab-btn" data-tab="mapper" role="tab" aria-selected="false">
+      2. ลากโซนประเภท <span class="tab-sub">(Zone Mapper)</span>
+    </button>
+    <button type="button" class="tab-btn" data-tab="verify" role="tab" aria-selected="false">
+      3. ตรวจทาน &amp; คำนวณ <span class="tab-sub">(Verify &amp; Calc)</span>
+    </button>
+    <button type="button" class="tab-btn" data-tab="settings" role="tab" aria-selected="false">
+      4. ตั้งค่างวด &amp; กติกา <span class="tab-sub">(Draws &amp; Rules)</span>
+    </button>
+  </nav>
+
+  <main class="container">
+    <!-- Toast Notifications -->
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <!-- ================================================================ -->
+    <!-- TAB 1: INBOX & UPLOAD                                            -->
+    <!-- ================================================================ -->
+    <section id="tab-inbox" class="tab-panel active" role="tabpanel">
+      <div class="grid-inbox-top">
+        <!-- Upload Card -->
+        <div class="card">
+          <div class="card-header">
+            <h2>อัปโหลดรูปแผ่นหวย</h2>
+            <button type="button" class="btn btn-secondary" id="btn-scan-inbox">
+              สแกนโฟลเดอร์ Inbox
+            </button>
+          </div>
+
+          <form id="upload-form" class="upload-form">
+            <label class="dropzone" id="upload-dropzone" for="upload-file-input">
+              <input type="file" id="upload-file-input" accept=".jpg,.jpeg,.png,.bmp,.tif,.tiff,.webp" required hidden>
+              <div class="dropzone-icon" aria-hidden="true">&#128196;</div>
+              <div class="dropzone-text" id="dropzone-label">
+                <strong>คลิกเลือกไฟล์รูป</strong> หรือลากรูปแผ่นหวยมาวางที่นี่
+              </div>
+              <div class="dropzone-hint">รองรับ JPG, PNG, BMP, TIF, WEBP (จากเครื่องสแกนหรือมือถือ)</div>
+            </label>
+
+            <div class="form-row-3">
+              <label class="field">
+                <span>ชื่อลูกค้า</span>
+                <input type="text" id="upload-customer" placeholder="เช่น แอน, สมชาย">
+              </label>
+              <label class="field">
+                <span>งวดวันที่</span>
+                <select id="upload-draw-id">
+                  <option value="">-- ยังไม่ระบุงวด --</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>ยอดรวมทั้งแผ่น (ช่องมุมขวาบน)</span>
+                <input type="number" id="upload-grand-total" min="0" step="1" placeholder="เช่น 14560">
+              </label>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary" id="btn-upload-submit">
+                อัปโหลดแผ่นหวย
+              </button>
+              <span class="muted-text" id="upload-hint">ระบบจะปรับภาพเอียงและสร้างภาพตัวอย่างขนาดเบาให้โดยอัตโนมัติ</span>
+            </div>
+          </form>
+        </div>
+
+        <!-- Quick Tips Card -->
+        <div class="card card-tips">
+          <h3>ขั้นตอนการทำงานด่วน</h3>
+          <ol class="steps-list">
+            <li>สแกนใบหวยลงโฟลเดอร์ <code>data/inbox/</code> หรืออัปโหลดทางซ้าย</li>
+            <li>กด <strong>เปิดลากโซน</strong> ใช้ปุ่มลัด <code>1–5</code> ลากกรอบครอบคู่ <code>[เลข | ราคา]</code></li>
+            <li>กด <strong>บันทึกกรอบ &amp; อ่านเลข</strong> ระบบตัดรูปแต่ละช่องให้อัตโนมัติ</li>
+            <li>ตรวจทานในหน้า 3 ด้วย <code>F8</code> (ข้ามไปจุดผิดถัดไป) และ <code>Enter</code></li>
+            <li>กด <strong>ยืนยัน</strong> &rarr; <strong>คำนวณยอด &amp; ตรวจรางวัล</strong> &rarr; ส่งออก Excel</li>
+          </ol>
+        </div>
+      </div>
+
+      <!-- Sheets Queue Table -->
+      <div class="card">
+        <div class="card-header">
+          <h2>รายการแผ่นหวยทั้งหมด (<span id="sheets-count">0</span>)</h2>
+          <div class="inline-controls">
+            <select id="inbox-status-filter" aria-label="กรองสถานะ">
+              <option value="">ทุกสถานะ</option>
+              <option value="NEW">NEW (ใหม่)</option>
+              <option value="ZONED">ZONED (ลากโซนแล้ว)</option>
+              <option value="OCR_DONE">OCR_DONE (อ่านเลขแล้ว)</option>
+              <option value="VERIFIED">VERIFIED (ยืนยันแล้ว)</option>
+              <option value="CALCULATED">CALCULATED (คำนวณแล้ว)</option>
+            </select>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-sheets">รีเฟรช</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>ชื่อลูกค้า</th>
+                <th>ชื่อไฟล์ต้นฉบับ</th>
+                <th>สถานะ</th>
+                <th class="num">ยอดรวมทั้งแผ่น</th>
+                <th>OCR</th>
+                <th>เวลาที่นำเข้า</th>
+                <th class="actions-col">จัดการ</th>
+              </tr>
+            </thead>
+            <tbody id="sheets-tbody">
+              <tr><td colspan="8" class="empty-cell">กำลังโหลดข้อมูล...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- TAB 2: INTERACTIVE CANVAS ZONE-MAPPER                            -->
+    <!-- ================================================================ -->
+    <section id="tab-mapper" class="tab-panel" role="tabpanel">
+      <div id="mapper-empty-state" class="card empty-banner hidden">
+        <p>กรุณาเลือกแผ่นหวยจากแท็บ <strong>1. คิวแผ่นหวย</strong> เพื่อเริ่มลากโซนประเภท</p>
+        <button type="button" class="btn btn-primary" data-goto-tab="inbox">ไปที่คิวแผ่นหวย</button>
+      </div>
+
+      <div id="mapper-workspace">
+        <!-- Sheet Metadata Header -->
+        <div class="card compact-card meta-bar">
+          <div class="meta-bar-title">
+            <span class="sheet-id-tag" id="mapper-sheet-badge">#-</span>
+            <span id="mapper-sheet-filename" class="muted-text">-</span>
+          </div>
+          <div class="meta-bar-fields">
+            <label class="field-inline">
+              <span>ชื่อลูกค้า</span>
+              <input type="text" id="mapper-customer" placeholder="ชื่อลูกค้า">
+            </label>
+            <label class="field-inline">
+              <span>งวด</span>
+              <select id="mapper-draw-id">
+                <option value="">-- ไม่ระบุ --</option>
+              </select>
+            </label>
+            <label class="field-inline">
+              <span>รวมทั้งแผ่น</span>
+              <input type="number" id="mapper-grand-total" min="0" step="1" placeholder="ยอดรวม">
+            </label>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-mapper-save-meta">บันทึกหัวใบ</button>
+          </div>
+        </div>
+
+        <!-- Brush & Drawing Mode Toolbar -->
+        <div class="card compact-card mapper-toolbar">
+          <div class="brush-group" id="brush-palette" role="group" aria-label="เลือกประเภท (ปุ่มลัด 1-5)">
+            <span class="toolbar-label">ประเภท (กด 1–5):</span>
+            <button type="button" class="brush-btn active" data-category="ท้ายที่ 1" style="--cat-color:#2563eb">
+              <kbd>1</kbd> ท้ายที่ 1
+            </button>
+            <button type="button" class="brush-btn" data-category="โต๊ดท้าย" style="--cat-color:#ea580c">
+              <kbd>2</kbd> โต๊ดท้าย
+            </button>
+            <button type="button" class="brush-btn" data-category="ท้าย+โต๊ดท้าย" style="--cat-color:#7c3aed">
+              <kbd>3</kbd> ท้าย+โต๊ดท้าย
+            </button>
+            <button type="button" class="brush-btn" data-category="บน" style="--cat-color:#16a34a">
+              <kbd>4</kbd> บน
+            </button>
+            <button type="button" class="brush-btn" data-category="ล่าง" style="--cat-color:#0d9488">
+              <kbd>5</kbd> ล่าง
+            </button>
+          </div>
+
+          <div class="mode-group">
+            <div class="segmented" role="group" aria-label="โหมดการวาด">
+              <button type="button" class="seg-btn active" data-draw-mode="FREEHAND" id="btn-mode-freehand">
+                ลากกรอบอิสระ
+              </button>
+              <button type="button" class="seg-btn" data-draw-mode="GRID_SNAP" id="btn-mode-grid">
+                จับเส้นตารางอัตโนมัติ
+              </button>
+            </div>
+            <button type="button" class="btn btn-cyan btn-sm" id="btn-detect-grid">
+              ตรวจจับเส้นตาราง (Auto-Grid)
+            </button>
+            <select id="mapper-zoom" aria-label="ขนาดซูมภาพ" class="zoom-select">
+              <option value="fit">พอดีจอ</option>
+              <option value="1">100%</option>
+              <option value="1.25">125%</option>
+              <option value="1.5">150%</option>
+              <option value="2">200%</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Main Canvas + Side Panel -->
+        <div class="mapper-layout">
+          <div class="card canvas-card">
+            <div class="canvas-help-bar">
+              <span id="mapper-mode-hint">โหมดลากกรอบอิสระ: ลากเมาส์ครอบคู่ [เลข | ราคา] &bull; ลากเส้นแบ่งกลางเพื่อปรับสัดส่วน &bull; กด Delete ลบกรอบที่เลือก</span>
+              <span id="grid-status-text" class="grid-status-text"></span>
+            </div>
+            <div class="canvas-scroll" id="canvas-scroll">
+              <canvas id="zone-canvas" width="900" height="600"></canvas>
+            </div>
+          </div>
+
+          <aside class="mapper-sidebar">
+            <!-- Copy Zones Card -->
+            <div class="card compact-card">
+              <div class="sidebar-subhead">คัดลอกกรอบจากแผ่นอื่น</div>
+              <div class="copy-zone-row">
+                <select id="copy-source-sheet">
+                  <option value="">-- เลือกแผ่นต้นแบบ --</option>
+                </select>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-zones">คัดลอก</button>
+              </div>
+            </div>
+
+            <!-- Zones List Card -->
+            <div class="card compact-card zones-panel">
+              <div class="zones-panel-header">
+                <h3>โซนที่วาดไว้ (<span id="zones-count">0</span>)</h3>
+                <button type="button" class="btn btn-danger-outline btn-xs" id="btn-clear-zones">ล้างทั้งหมด</button>
+              </div>
+              <div id="zones-list" class="zones-list">
+                <div class="empty-cell">ยังไม่มีโซน &mdash; ลากกรอบบนรูปด้านซ้าย</div>
+              </div>
+            </div>
+
+            <!-- OCR & Action Card -->
+            <div class="card compact-card action-panel">
+              <label class="field">
+                <span>เครื่องมืออ่านเลข (OCR Engine)</span>
+                <select id="mapper-ocr-engine"></select>
+              </label>
+              <label class="checkbox-line">
+                <input type="checkbox" id="mapper-skip-blank" checked>
+                <span>ข้ามช่องว่างอัตโนมัติ (เร็วขึ้น)</span>
+              </label>
+              <button type="button" class="btn btn-secondary btn-block" id="btn-save-zones">
+                บันทึกกรอบ
+              </button>
+              <button type="button" class="btn btn-primary btn-block" id="btn-save-and-ocr">
+                บันทึกกรอบ &amp; อ่านเลข (Run OCR)
+              </button>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- TAB 3: SIDE-BY-SIDE VERIFICATION & CALCULATION                   -->
+    <!-- ================================================================ -->
+    <section id="tab-verify" class="tab-panel" role="tabpanel">
+      <div id="verify-empty-state" class="card empty-banner hidden">
+        <p>กรุณาเลือกแผ่นหวยจากแท็บ <strong>1. คิวแผ่นหวย</strong> เพื่อตรวจทานและคำนวณ</p>
+        <button type="button" class="btn btn-primary" data-goto-tab="inbox">ไปที่คิวแผ่นหวย</button>
+      </div>
+
+      <div id="verify-workspace">
+        <!-- Header & Grand Total Health Banner -->
+        <div class="card compact-card verify-banner" id="checksum-health-banner">
+          <div class="health-left">
+            <div class="health-title">
+              <span class="sheet-id-tag" id="verify-sheet-badge">#-</span>
+              <strong id="verify-customer-name">-</strong>
+              <span class="status-badge" id="verify-status-badge">-</span>
+            </div>
+            <div class="health-metrics" id="verify-health-metrics">
+              <span>รวมทั้งแผ่น (ช่องบน): <strong id="metric-grand-target">-</strong></span>
+              <span>ผลรวมทุกแถวที่กรอก: <strong id="metric-grand-actual">0</strong></span>
+              <span>ส่วนต่าง: <strong id="metric-grand-diff">-</strong></span>
+              <span class="pill-count err" id="metric-error-count">ผิด 0</span>
+              <span class="pill-count warn" id="metric-warn-count">เตือน 0</span>
+            </div>
+          </div>
+          <div class="health-actions">
+            <button type="button" class="btn btn-warning" id="btn-next-error" title="ปุ่มลัด F8">
+              <kbd>F8</kbd> ไปจุดผิดถัดไป
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-verify-reload">รีโหลด</button>
+          </div>
+        </div>
+
+        <!-- Sticky Action Bar -->
+        <div class="verify-actionbar">
+          <div class="actionbar-left">
+            <span id="verify-dirty-indicator" class="dirty-badge hidden">มีการแก้ไขที่ยังไม่บันทึก</span>
+            <span class="muted-text">คีย์ลัด: <code>Enter</code> ช่องถัดไป &bull; <code>F8</code> จุดผิดถัดไป</span>
+          </div>
+          <div class="actionbar-right">
+            <button type="button" class="btn btn-secondary" id="btn-save-entries">บันทึกตัวเลข</button>
+            <button type="button" class="btn btn-success" id="btn-verify-sheet">ยืนยันความถูกต้อง (Verify)</button>
+            <button type="button" class="btn btn-primary" id="btn-calculate-sheet">คำนวณยอด &amp; ตรวจรางวัล</button>
+          </div>
+        </div>
+
+        <!-- Zone Cards Container -->
+        <div id="verify-zones-container" class="verify-zones-container"></div>
+
+        <!-- Calculation Summary & Audit Log -->
+        <div id="calc-results-section" class="calc-results-section hidden">
+          <div class="card">
+            <div class="card-header">
+              <h2>สรุปผลการคำนวณ &amp; ตรวจรางวัล</h2>
+              <div class="inline-controls">
+                <a class="btn btn-secondary btn-sm" id="btn-export-csv" href="#" download>ดาวน์โหลด CSV (Excel)</a>
+                <a class="btn btn-success btn-sm" id="btn-export-xlsx" href="#" download>ดาวน์โหลด Excel (.xlsx)</a>
+              </div>
+            </div>
+
+            <div class="kpi-grid">
+              <div class="kpi-card">
+                <div class="kpi-label">ยอดซื้อรวม (Gross)</div>
+                <div class="kpi-value" id="kpi-gross">0</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">ส่วนลดรวม (Discount)</div>
+                <div class="kpi-value" id="kpi-discount">0</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">ยอดสุทธิที่ต้องเก็บ (Net Cost)</div>
+                <div class="kpi-value" id="kpi-net-cost">0</div>
+              </div>
+              <div class="kpi-card kpi-gold">
+                <div class="kpi-label">ยอดถูกรางวัล (Payout)</div>
+                <div class="kpi-value" id="kpi-payout">0</div>
+              </div>
+              <div class="kpi-card" id="kpi-profit-card">
+                <div class="kpi-label" id="kpi-profit-label">กำไร/ขาดทุน เจ้ามือ (ลูกค้า)</div>
+                <div class="kpi-value" id="kpi-profit">0</div>
+                <div class="kpi-sub" id="kpi-profit-sub"></div>
+              </div>
+            </div>
+
+            <!-- Category Breakdown -->
+            <h3 class="section-subhead">แยกตามประเภท</h3>
+            <div class="table-wrap">
+              <table class="data-table compact-table">
+                <thead>
+                  <tr>
+                    <th>ประเภท</th>
+                    <th class="num">จำนวนขา</th>
+                    <th class="num">ถูกรางวัล</th>
+                    <th class="num">ยอดซื้อ</th>
+                    <th class="num">ส่วนลด</th>
+                    <th class="num">ยอดสุทธิ</th>
+                    <th class="num">เงินรางวัล</th>
+                  </tr>
+                </thead>
+                <tbody id="calc-by-category-tbody"></tbody>
+              </table>
+            </div>
+
+            <!-- Immutable Audit Table -->
+            <div class="audit-header">
+              <h3 class="section-subhead">ตารางบันทึกการคำนวณถาวร (Immutable Audit Log)</h3>
+              <label class="checkbox-line">
+                <input type="checkbox" id="filter-winners-only">
+                <span>แสดงเฉพาะรายการที่ถูกรางวัล</span>
+              </label>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table compact-table">
+                <thead>
+                  <tr>
+                    <th>เลข</th>
+                    <th>ประเภท</th>
+                    <th>ขาคำนวณ</th>
+                    <th class="num">ยอดฐาน</th>
+                    <th class="num">ส่วนลด</th>
+                    <th class="num">สุทธิ</th>
+                    <th>สถานะ</th>
+                    <th>สูตรคำนวณ</th>
+                    <th class="num">เงินรางวัล</th>
+                  </tr>
+                </thead>
+                <tbody id="calc-audit-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- TAB 4: DRAWS, WINNING NUMBERS, RESTRICTED & RULE SETS            -->
+    <!-- ================================================================ -->
+    <section id="tab-settings" class="tab-panel" role="tabpanel">
+      <div class="settings-grid">
+        <!-- Left Column: Draws & Winning Numbers & Restricted -->
+        <div class="settings-col">
+          <div class="card">
+            <div class="card-header">
+              <h2>งวดหวย &amp; ผลรางวัล</h2>
+            </div>
+
+            <form id="draw-create-form" class="inline-form">
+              <label class="field">
+                <span>วันที่งวด</span>
+                <input type="date" id="new-draw-date" required>
+              </label>
+              <label class="field grow">
+                <span>ชื่อเรียกงวด (ไม่บังคับ)</span>
+                <input type="text" id="new-draw-label" placeholder="เช่น งวด 1 เม.ย.">
+              </label>
+              <button type="submit" class="btn btn-primary btn-sm align-end">สร้างงวดใหม่</button>
+            </form>
+
+            <div class="draw-select-row">
+              <label class="field grow">
+                <span>เลือกงวดที่ต้องการแก้ไข</span>
+                <select id="settings-draw-select">
+                  <option value="">-- เลือกงวด --</option>
+                </select>
+              </label>
+              <span class="status-badge" id="settings-draw-status">-</span>
+            </div>
+
+            <form id="winning-form" class="winning-form">
+              <div class="form-row-3">
+                <label class="field">
+                  <span>3 ตัวบน (ท้ายที่ 1)</span>
+                  <input type="text" id="win-last3" maxlength="3" pattern="[0-9]*" placeholder="เช่น 123" class="mono-input">
+                </label>
+                <label class="field">
+                  <span>2 ตัวบน</span>
+                  <input type="text" id="win-last2" maxlength="2" pattern="[0-9]*" placeholder="เว้นว่าง=2ตัวท้าย" class="mono-input">
+                </label>
+                <label class="field">
+                  <span>2 ตัวล่าง</span>
+                  <input type="text" id="win-bottom2" maxlength="2" pattern="[0-9]*" placeholder="เช่น 88" class="mono-input">
+                </label>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-success" id="btn-save-winning">บันทึกผลรางวัล</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Restricted Numbers (เลขอั้น) -->
+          <div class="card">
+            <div class="card-header">
+              <h2>เลขอั้น / จ่ายครึ่ง (ประจำงวดที่เลือก)</h2>
+            </div>
+
+            <form id="restricted-form" class="restricted-form">
+              <div class="form-row-4">
+                <label class="field">
+                  <span>ประเภท</span>
+                  <select id="rest-category">
+                    <option value="*">ทุกประเภท (*)</option>
+                    <option value="ท้ายที่ 1">ท้ายที่ 1</option>
+                    <option value="โต๊ดท้าย">โต๊ดท้าย</option>
+                    <option value="ท้าย+โต๊ดท้าย">ท้าย+โต๊ดท้าย</option>
+                    <option value="บน">บน</option>
+                    <option value="ล่าง">ล่าง</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>ตัวเลข</span>
+                  <input type="text" id="rest-number" required pattern="[0-9]+" maxlength="3" placeholder="เช่น 123" class="mono-input">
+                </label>
+                <label class="field">
+                  <span>ตัวคูณจ่าย</span>
+                  <input type="text" id="rest-factor" value="0.5" placeholder="0.5 = จ่ายครึ่ง" required>
+                </label>
+                <label class="field">
+                  <span>หมายเหตุ</span>
+                  <input type="text" id="rest-note" placeholder="จ่ายครึ่ง">
+                </label>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary btn-sm" id="btn-add-restricted">เพิ่ม/อัปเดตเลขอั้น</button>
+              </div>
+            </form>
+
+            <div class="table-wrap">
+              <table class="data-table compact-table">
+                <thead>
+                  <tr>
+                    <th>ประเภท</th>
+                    <th>เลข</th>
+                    <th class="num">ตัวคูณ (Factor)</th>
+                    <th>หมายเหตุ</th>
+                    <th class="actions-col">ลบ</th>
+                  </tr>
+                </thead>
+                <tbody id="restricted-tbody">
+                  <tr><td colspan="5" class="empty-cell">เลือกงวดด้านบนเพื่อดูเลขอั้น</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Column: Rule Sets -->
+        <div class="settings-col">
+          <div class="card">
+            <div class="card-header">
+              <h2>กติกาอัตราจ่าย &amp; ส่วนลด (Rule Sets)</h2>
+            </div>
+
+            <div class="rule-select-row">
+              <label class="field grow">
+                <span>ชุดกติกา</span>
+                <select id="settings-rule-select"></select>
+              </label>
+              <span class="status-badge" id="settings-rule-version">v-</span>
+            </div>
+
+            <form id="rule-edit-form">
+              <div class="form-row-2">
+                <label class="field">
+                  <span>ชื่อชุดกติกา</span>
+                  <input type="text" id="rule-name" required>
+                </label>
+                <label class="field">
+                  <span>การหารเลขคี่ (ท้าย+โต๊ดท้าย)</span>
+                  <select id="rule-odd-split">
+                    <option value="DECIMAL">DECIMAL (เช่น 15 &rarr; 7.5 / 7.5)</option>
+                    <option value="FLOOR">FLOOR (เช่น 15 &rarr; 7 / 8)</option>
+                    <option value="CEIL">CEIL (เช่น 15 &rarr; 8 / 7)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table compact-table rules-table">
+                  <thead>
+                    <tr>
+                      <th>ประเภท</th>
+                      <th class="num">อัตราจ่าย (x)</th>
+                      <th class="num">ส่วนลด (%)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="rules-categories-tbody"></tbody>
+                </table>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary" id="btn-save-rule">บันทึกกติกา (เพิ่มเวอร์ชันใหม่)</button>
+                <span class="muted-text">การแก้ไขจะมีผลเฉพาะการคำนวณครั้งใหม่ ไม่กระทบประวัติเก่า</span>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Force Verify Override Modal -->
+  <div id="override-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="override-modal-title">
+    <div class="modal-box">
+      <h3 id="override-modal-title">ยอดรวมยังไม่ตรง &mdash; ต้องการบังคับยืนยันหรือไม่?</h3>
+      <p id="override-modal-summary" class="muted-text"></p>
+      <label class="field">
+        <span>หมายเหตุเหตุผลในการบังคับยืนยัน (จำเป็น)</span>
+        <textarea id="override-note-input" rows="3" placeholder="เช่น ลูกค้าเขียนบวกผิดบนกระดาษ ยอดที่ถูกต้องคือ ..."></textarea>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" id="btn-override-cancel">กลับไปแก้ไข</button>
+        <button type="button" class="btn btn-danger" id="btn-override-confirm">บังคับยืนยันพร้อมบันทึกหมายเหตุ</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/canvas_zones.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
