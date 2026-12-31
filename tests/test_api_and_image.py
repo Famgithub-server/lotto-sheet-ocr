@@ -259,17 +259,18 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css?v=14" in index_res.text
-        assert "/static/canvas_zones.js?v=14" in index_res.text
-        assert "/static/app.js?v=14" in index_res.text
+        assert "/static/styles.css?v=15" in index_res.text
+        assert "/static/canvas_zones.js?v=15" in index_res.text
+        assert "/static/app.js?v=15" in index_res.text
         assert "mapper-ollama-model-wrap" in index_res.text
         assert "mapper-ollama-model" in index_res.text
         assert "btn-export-draw-xlsx" in index_res.text
         assert "btn-copy-draw-line" in index_res.text
         assert "draw-summary-customers-tbody" in index_res.text
         assert "draw-summary-winners-tbody" in index_res.text
-        assert "metric-review-count" in index_res.text
-        assert "ควรเช็กซ้ำ" in index_res.text
+        assert "metric-review-count" not in index_res.text
+        assert "ควรเช็กซ้ำ" not in index_res.text
+        assert "จุดผิดถัดไป" in index_res.text
         assert "calc-loading-card" in index_res.text
         assert "calc-step-1" in index_res.text
         assert "calc-step-4" in index_res.text
@@ -297,15 +298,16 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         assert 'engines.find((e) => e.name === "rapidocr" && e.available)' in app_js
         assert "data-open-draw-sheet" in app_js
         assert "formatDrawSummaryForLine" in app_js
-        assert "entry-row-warn" in app_js
-        assert "data-has-warn" in app_js
-        assert "LOW_CONF_THRESHOLD = 0.85" in app_js
-        assert "ไม่ค่อยมั่นใจ" in app_js
+        assert "entry-row-warn" not in app_js
+        assert "data-has-warn" not in app_js
+        assert "LOW_CONF_THRESHOLD" not in app_js
+        assert "ไม่ค่อยมั่นใจ" not in app_js
         styles_css = client.get("/static/styles.css").text
         assert ".hint-pill-btn" in styles_css
-        assert ".entry-row-warn" in styles_css
-        assert ".input-warn" in styles_css
-        assert ".low-conf-badge" in styles_css
+        assert ".entry-row-warn" not in styles_css
+        assert ".input-warn" not in styles_css
+        assert ".input-focus-warn" not in styles_css
+        assert ".low-conf-badge" not in styles_css
         for asset_path, expected_type in (
             ("/static/styles.css", "text/css"),
             ("/static/canvas_zones.js", "javascript"),

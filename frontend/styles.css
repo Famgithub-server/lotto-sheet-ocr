@@ -983,22 +983,6 @@ tr.row-deleted:hover {
   box-shadow: inset 3px 0 0 #ef4444;
 }
 
-.entry-row.row-warn,
-.entry-row.entry-row-warn {
-  background: #fffbeb;
-  border-left: 3px solid #f59e0b;
-}
-
-.entry-row.row-warn td:first-child,
-.entry-row.entry-row-warn td:first-child {
-  box-shadow: inset 3px 0 0 #f59e0b;
-}
-
-.entry-row.row-warn:hover,
-.entry-row.entry-row-warn:hover {
-  background: #fef3c7;
-}
-
 .entry-row.row-blank {
   opacity: 0.5;
   background: #f1f5f9;
@@ -1057,34 +1041,8 @@ tr.row-deleted:hover {
   color: var(--err);
 }
 
-.verify-input.input-warn {
-  border-color: #f59e0b;
-  background: #fffef5;
-  color: #92400e;
-}
-
 .verify-input.input-focus-err {
   outline: 3px solid #ef4444 !important;
-}
-
-.verify-input.input-focus-warn {
-  outline: 3px solid #f59e0b !important;
-}
-
-.low-conf-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  margin: 1px 4px 2px 0;
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid #f59e0b;
-  background: #fef3c7;
-  color: #92400e;
-  font-size: 10.5px;
-  font-weight: 700;
-  line-height: 1.35;
-  white-space: nowrap;
 }
 
 .issue-tag {

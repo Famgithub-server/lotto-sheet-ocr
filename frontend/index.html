@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ระบบอ่านโพยหวย &amp; คำนวณยอด (Lotto Sheet OCR)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=14">
+  <link rel="stylesheet" href="/static/styles.css?v=15">
 </head>
 <body>
   <!-- Top Navigation Bar -->
@@ -330,13 +330,12 @@
               <span>ผลรวมทุกแถวที่กรอก: <strong id="metric-grand-actual">0</strong></span>
               <span>ส่วนต่าง: <strong id="metric-grand-diff">-</strong></span>
               <span class="pill-count err" id="metric-error-count">ผิด 0</span>
-              <span class="pill-count warn" id="metric-review-count" title="แถวที่ OCR ไม่ค่อยมั่นใจหรือมีคำแนะนำให้ลองเช็กซ้ำ">ควรเช็กซ้ำ 0</span>
               <span class="pill-count warn" id="metric-warn-count">เตือน 0</span>
             </div>
           </div>
           <div class="health-actions">
-            <button type="button" class="btn btn-warning" id="btn-next-error" title="ปุ่มลัด F8 — ข้ามไปจุดผิดสีแดงก่อน แล้วตามด้วยจุดไม่ค่อยมั่นใจสีเหลือง">
-              <kbd>F8</kbd> ไปจุดผิด/เช็กซ้ำ
+            <button type="button" class="btn btn-warning" id="btn-next-error" title="ปุ่มลัด F8 — ข้ามไปจุดผิดถัดไป">
+              <kbd>F8</kbd> จุดผิดถัดไป
             </button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-verify-reload">รีโหลด</button>
           </div>
@@ -346,7 +345,7 @@
         <div class="verify-actionbar">
           <div class="actionbar-left">
             <span id="verify-dirty-indicator" class="dirty-badge hidden">มีการแก้ไขที่ยังไม่บันทึก</span>
-            <span class="muted-text">คีย์ลัด: <code>Enter</code> ช่องถัดไป &bull; <code>F8</code> จุดผิด/เช็กซ้ำ</span>
+            <span class="muted-text">คีย์ลัด: <code>Enter</code> ช่องถัดไป &bull; <code>F8</code> จุดผิดถัดไป</span>
           </div>
           <div class="actionbar-right">
             <button type="button" class="btn btn-secondary" id="btn-save-entries">บันทึกตัวเลข</button>
@@ -824,7 +823,7 @@
     </div>
   </div>
 
-  <script src="/static/canvas_zones.js?v=14"></script>
-  <script src="/static/app.js?v=14"></script>
+  <script src="/static/canvas_zones.js?v=15"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>

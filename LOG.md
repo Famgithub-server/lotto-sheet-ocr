@@ -627,3 +627,27 @@
      - Added `test_hybrid_field_level_merge_and_digit_length_guard` covering all field-level preservation and digit-length guard cases.
 - **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**34 passed, 0 failed**, `3.90s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.
+
+---
+
+## 2026-12-31 — Session 1 (Remove Yellow Low-Confidence Row Highlight & Badge — `?v=15`)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Reason:** User requested removing the yellow "not confident" row tint and badge (`"เอาไม่มันใจออกดีกว่ายังไงก็ต้องดูทั้งหมดอยู่ดี"`) so Tab 3 stays clean with only red hard errors highlighted, since the operator reviews all rows anyway.
+- **Implemented Changes (Cache-Busted to `?v=15`):**
+  1. **Removed Low-Confidence Yellow Row Logic (`frontend/app.js`):**
+     - Removed `LOW_CONF_THRESHOLD`, `getEntryConfidence()`, `isSheetVerifiedOrCalculated()`, `getEntryWarnInfo()`, and `countReviewWarnRows()`.
+     - Removed `metric-review-count` updates from `updateLiveChecksumsBanner()` (kept `#metric-error-count` and `#metric-warn-count`).
+     - Removed `row-warn`/`entry-row-warn`, `input-warn`, `data-has-warn`, and `low-conf-badge` (`"ไม่ค่อยมั่นใจ (XX%) — ลองเช็กซ้ำ"`) from `renderVerifyTab()` and the `input`, `is_blank` `change`, and hint-pill `click` handlers in `initVerifyEvents()`.
+     - Kept red hard error highlighting (`row-error entry-row-error`, `input-error`, `data-has-error="1"`) and kept the compact `หมายเหตุ` column for error tags and 1-click hint pills (without tinting rows yellow).
+     - Restored `jumpToNextError()` (`F8`) to cycle only through red error inputs (`data-has-error="1"`, falling back to `.zone-mismatch` inputs) with `.input-focus-err` and restored the empty-state toast to `"ไม่พบจุดผิดพลาด! ยอดและตัวเลขดูเรียบร้อยดี"`.
+  2. **Cleaned Tab 3 Banner & Bumped Cache Strings (`frontend/index.html`):**
+     - Removed `#metric-review-count` (`ควรเช็กซ้ำ 0`) from the Checksum banner.
+     - Restored `#btn-next-error` label/tooltip and actionbar shortcut text to `จุดผิดถัดไป`.
+     - Bumped asset query strings (`styles.css`, `canvas_zones.js`, `app.js`) to `?v=15`.
+  3. **Removed Unused CSS (`frontend/styles.css`):**
+     - Removed `.entry-row.row-warn`, `.entry-row.entry-row-warn`, `.verify-input.input-warn`, `.verify-input.input-focus-warn`, and `.low-conf-badge` rules while preserving `.hint-list`, `.hint-pill-btn`, `.hint-warn-badge`, and red error styles.
+  4. **Tests (`tests/test_api_and_image.py`):**
+     - Updated `test_frontend_static_assets_served` to expect `?v=15`, `"จุดผิดถัดไป"`, and assert removal of `metric-review-count`, `ควรเช็กซ้ำ`, `entry-row-warn`, `data-has-warn`, `LOW_CONF_THRESHOLD`, `ไม่ค่อยมั่นใจ`, `.entry-row-warn`, `.input-warn`, `.input-focus-warn`, and `.low-conf-badge` (while retaining `data-apply-hint-number` and `.hint-pill-btn`).
+- **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**34 passed, 0 failed**, `4.16s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.

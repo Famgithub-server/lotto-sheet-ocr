@@ -1261,53 +1261,6 @@
     return total;
   }
 
-  const LOW_CONF_THRESHOLD = 0.85;
-
-  function getEntryConfidence(entry) {
-    if (!entry || entry.ocr_confidence === null || entry.ocr_confidence === undefined || entry.ocr_confidence === "") {
-      return null;
-    }
-    const val = Number(entry.ocr_confidence);
-    return Number.isFinite(val) ? val : null;
-  }
-
-  function isSheetVerifiedOrCalculated() {
-    const st = state.activeSheet && state.activeSheet.status;
-    return st === "VERIFIED" || st === "CALCULATED";
-  }
-
-  function getEntryWarnInfo(entry, isBlank, rowErr) {
-    if (isBlank || rowErr || entry.is_verified || isSheetVerifiedOrCalculated()) {
-      return { isWarn: false, isLowConf: false, confVal: null, confPct: null, hasHints: false };
-    }
-    const confVal = getEntryConfidence(entry);
-    const isLowConf = confVal !== null && confVal > 0 && confVal < LOW_CONF_THRESHOLD;
-    const hasHints = Array.isArray(entry.hints) && entry.hints.length > 0;
-    return {
-      isWarn: isLowConf || hasHints,
-      isLowConf,
-      confVal,
-      confPct: confVal !== null ? Math.round(confVal * 100) : null,
-      hasHints,
-    };
-  }
-
-  function countReviewWarnRows(issueMapOverride) {
-    const issueMap = issueMapOverride || getEntryIssuesMap();
-    let count = 0;
-    for (let i = 0; i < state.activeEntries.length; i += 1) {
-      const entry = state.activeEntries[i];
-      const eKey = getEntryClientKey(entry, i);
-      const isBlank = Boolean(entry.is_blank);
-      const issues = issueMap.get(eKey) || [];
-      const rowErr = !isBlank && issues.length > 0;
-      if (getEntryWarnInfo(entry, isBlank, rowErr).isWarn) {
-        count += 1;
-      }
-    }
-    return count;
-  }
-
   function updateLiveChecksumsBanner() {
     if (!state.activeSheet) return;
     let grandActualCents = 0n;
@@ -1320,7 +1273,6 @@
     const actualEl = $("metric-grand-actual");
     const diffEl = $("metric-grand-diff");
     const errEl = $("metric-error-count");
-    const reviewEl = $("metric-review-count");
     const warnEl = $("metric-warn-count");
 
     actualEl.textContent = fmtNumberStr(centsToStr(grandActualCents));
@@ -1332,13 +1284,8 @@
     const cs = state.activeChecksums;
     const errCount = cs ? cs.error_count : 0;
     const warnCount = cs ? cs.warning_count : 0;
-    const reviewCount = countReviewWarnRows();
     errEl.textContent = `ผิด ${errCount}`;
     errEl.className = errCount > 0 ? "pill-count err" : "pill-count ok";
-    if (reviewEl) {
-      reviewEl.textContent = `ควรเช็กซ้ำ ${reviewCount}`;
-      reviewEl.className = reviewCount > 0 ? "pill-count warn" : "pill-count ok";
-    }
     warnEl.textContent = `เตือน ${warnCount}`;
 
     if (targetRaw === null || targetRaw === undefined || targetRaw === "") {
@@ -1422,11 +1369,9 @@
                 const hasNumErr = !isBlank && issues.some((i) => i.includes("NUMBER") || i.includes("DIGIT") || i.includes("CATEGORY"));
                 const hasPriceErr = !isBlank && issues.some((i) => i.includes("PRICE"));
                 const rowErr = !isBlank && issues.length > 0;
-                const warnInfo = getEntryWarnInfo(entry, isBlank, rowErr);
-                const rowWarn = warnInfo.isWarn;
                 const rowCls = [
                   "entry-row",
-                  rowErr ? "row-error entry-row-error" : rowWarn ? "row-warn entry-row-warn" : "",
+                  rowErr ? "row-error entry-row-error" : "",
                   isBlank ? "row-blank" : "",
                 ]
                   .filter(Boolean)
@@ -1439,9 +1384,6 @@
                   : '<span class="no-crop">เพิ่มเอง</span>';
                 const issueBadges = !isBlank
                   ? issues.map((is) => `<span class="issue-tag">${esc(formatIssue(is))}</span>`).join("")
-                  : "";
-                const lowConfBadge = warnInfo.isLowConf
-                  ? `<span class="low-conf-badge">🔍 ไม่ค่อยมั่นใจ (${warnInfo.confPct}%) — ลองเช็กซ้ำ</span>`
                   : "";
                 const hints = !isBlank && Array.isArray(entry.hints) ? entry.hints : [];
                 const hintBadges = hints.length
@@ -1462,8 +1404,8 @@
                   entry.raw_ocr_price && String(entry.raw_ocr_price) !== String(entry.verified_price ?? "")
                     ? `<span class="raw-hint">OCR: ${esc(entry.raw_ocr_price)}</span>`
                     : "";
-                const numInpCls = hasNumErr ? "input-error" : rowWarn ? "input-warn" : "";
-                const priceInpCls = hasPriceErr ? "input-error" : rowWarn ? "input-warn" : "";
+                const numInpCls = hasNumErr ? "input-error" : "";
+                const priceInpCls = hasPriceErr ? "input-error" : "";
 
                 return `
                   <tr class="${rowCls}" data-entry-key="${esc(eKey)}" data-zone-id="${z.id}">
@@ -1476,7 +1418,7 @@
                             data-efield="verified_number" data-ekey="${esc(eKey)}"
                             value="${esc(entry.verified_number ?? "")}"
                             ${isBlank ? "disabled" : ""}
-                            ${hasNumErr ? 'data-has-error="1"' : rowWarn ? 'data-has-warn="1"' : ""}>
+                            ${hasNumErr ? 'data-has-error="1"' : ""}>
                           ${rawNumHint}
                         </div>
                       </div>
@@ -1489,12 +1431,12 @@
                             data-efield="verified_price" data-ekey="${esc(eKey)}"
                             value="${esc(entry.verified_price ?? "")}"
                             ${isBlank ? "disabled" : ""}
-                            ${hasPriceErr ? 'data-has-error="1"' : rowWarn ? 'data-has-warn="1"' : ""}>
+                            ${hasPriceErr ? 'data-has-error="1"' : ""}>
                           ${rawPriceHint}
                         </div>
                       </div>
                     </td>
-                    <td>${issueBadges}${lowConfBadge}${hintBadges}</td>
+                    <td>${issueBadges}${hintBadges}</td>
                     <td style="text-align:center">
                       <input type="checkbox" title="ข้ามแถวนี้" data-efield="is_blank" data-ekey="${esc(eKey)}" ${isBlank ? "checked" : ""}>
                     </td>
@@ -1624,15 +1566,9 @@
   }
 
   function jumpToNextError() {
-    const errorInputs = Array.from(
+    let targetList = Array.from(
       document.querySelectorAll('#verify-zones-container input.verify-input[data-has-error="1"]:not(:disabled)')
     );
-    const warnInputs = Array.from(
-      document.querySelectorAll(
-        '#verify-zones-container input.verify-input[data-has-warn="1"]:not(:disabled):not([data-has-error="1"])'
-      )
-    );
-    let targetList = errorInputs.concat(warnInputs);
     if (!targetList.length) {
       // Fallback: jump to first input of a MISMATCH zone
       targetList = Array.from(
@@ -1640,21 +1576,20 @@
       );
     }
     if (!targetList.length) {
-      showToast("ไม่พบจุดผิดพลาดหรือจุดที่น่าสงสัย! ยอดและตัวเลขดูเรียบร้อยดี", "ok");
+      showToast("ไม่พบจุดผิดพลาด! ยอดและตัวเลขดูเรียบร้อยดี", "ok");
       return;
     }
 
-    document.querySelectorAll(".input-focus-err, .input-focus-warn").forEach((el) => {
-      el.classList.remove("input-focus-err", "input-focus-warn");
+    document.querySelectorAll(".input-focus-err").forEach((el) => {
+      el.classList.remove("input-focus-err");
     });
     state.lastErrorCursor = (state.lastErrorCursor + 1) % targetList.length;
     const target = targetList[state.lastErrorCursor];
-    const focusCls = target.dataset.hasError === "1" ? "input-focus-err" : "input-focus-warn";
     target.scrollIntoView({ behavior: "smooth", block: "center" });
     target.focus();
     target.select();
-    target.classList.add(focusCls);
-    setTimeout(() => target.classList.remove(focusCls), 1800);
+    target.classList.add("input-focus-err");
+    setTimeout(() => target.classList.remove("input-focus-err"), 1800);
   }
 
   async function verifyCurrentSheet(force = false, overrideNote = "") {
@@ -2060,15 +1995,6 @@
       entry.is_verified = true;
       state.entriesDirty = true;
       state.dirtyEntryKeys.add(eKey);
-      const tr = e.target.closest("tr");
-      if (tr) {
-        tr.classList.remove("row-warn", "entry-row-warn");
-        tr.querySelectorAll("input.verify-input").forEach((inp) => {
-          inp.classList.remove("input-warn", "input-focus-warn");
-          inp.removeAttribute("data-has-warn");
-        });
-        tr.querySelectorAll(".low-conf-badge").forEach((el) => el.remove());
-      }
       updateZoneHeaderLive(entry.zone_id);
     });
 
@@ -2124,18 +2050,8 @@
       const tr = e.target.closest("tr");
       if (tr) {
         tr.classList.toggle("row-blank", entry.is_blank);
-        const issues = getEntryIssuesMap().get(eKey) || [];
-        const rowErr = !entry.is_blank && issues.length > 0;
-        const rowWarn = getEntryWarnInfo(entry, entry.is_blank, rowErr).isWarn;
-        tr.classList.toggle("row-warn", rowWarn);
-        tr.classList.toggle("entry-row-warn", rowWarn);
         tr.querySelectorAll("input.verify-input").forEach((inp) => {
           inp.disabled = entry.is_blank;
-          if (!inp.dataset.hasError) {
-            inp.classList.toggle("input-warn", rowWarn);
-            if (rowWarn) inp.setAttribute("data-has-warn", "1");
-            else inp.removeAttribute("data-has-warn");
-          }
         });
       }
       updateZoneHeaderLive(entry.zone_id);
@@ -2196,12 +2112,6 @@
           const hintList = tr.querySelector(".hint-list");
           if (hintList && !hintList.children.length) hintList.remove();
           entry.is_verified = true;
-          tr.classList.remove("row-warn", "entry-row-warn");
-          tr.querySelectorAll("input.verify-input").forEach((inp) => {
-            inp.classList.remove("input-warn", "input-focus-warn");
-            inp.removeAttribute("data-has-warn");
-          });
-          tr.querySelectorAll(".low-conf-badge").forEach((el) => el.remove());
         }
         updateZoneHeaderLive(entry.zone_id);
         showToast(`เปลี่ยนตัวเลขเป็น ${suggested} แล้ว (กด "บันทึกตัวเลข" เพื่อยืนยัน)`, "info", 2600);
