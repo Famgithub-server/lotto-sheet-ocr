@@ -561,3 +561,29 @@
      - Added `test_draw_summary_by_customer_winners_and_xlsx_export` (multi-sheet / multi-customer including blank-name normalization, `by_customer`, per-sheet `winners`, `all_winners`, and 3-sheet `.xlsx` export).
 - **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**32 passed, 0 failed**, `3.55s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.
+
+---
+
+## 2026-12-31 — Session 1 (Ollama Model Selection: `granite3.2-vision:2b` vs `qwen2.5vl:3b`)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Changes (Cache-Busted to `?v=13`):**
+  1. **Backend (`backend/ocr_engine.py`, `backend/app.py`):**
+     - Added `RECOMMENDED_OLLAMA_MODELS = ("granite3.2-vision:2b", "qwen2.5vl:3b")`, `list_installed_ollama_models(base_url=OLLAMA_BASE_URL)` (queries `GET /api/tags` with 2.0s timeout, returns `[]` on error), and `_ollama_model_installed()` helper for exact tag matching.
+     - Updated `OllamaVLMEngine.__init__()` to track `_explicit_model` and accept `model: str | None = None`.
+     - Updated `OllamaVLMEngine.is_available()`: when `model` is NOT explicitly overridden and the default model is missing, checks `RECOMMENDED_OLLAMA_MODELS` (e.g., `granite3.2-vision:2b` installed while `qwen2.5vl:3b` is not), updates `self.model`, and reports accurately; when `ollama_model` IS explicitly passed, checks that exact model strictly.
+     - Updated `get_ocr_engine(name, ollama_model=None, **kwargs)` to construct `OllamaVLMEngine(model=...)` and `HybridLocalOCREngine(ollama=OllamaVLMEngine(model=...))` when `ollama_model` is provided.
+     - Exposed `"ollama_models"` and `"recommended_ollama_models"` in `GET /api/system/info`.
+     - Added `ollama_model: str | None = None` to `OCRRunRequest` and threaded it through `_execute_sheet_ocr(...)`, `POST /api/sheets/{id}/ocr`, `POST /api/sheets/{id}/ocr/start`, and `POST /api/sheets/{id}/zones/{zone_id}/ocr`.
+  2. **Frontend (`frontend/index.html`, `frontend/app.js` — `?v=13`):**
+     - Added `#mapper-ollama-model-wrap` + `<select id="mapper-ollama-model">` right below `#mapper-ocr-engine` in Tab 2, visible only when `#mapper-ocr-engine` is `hybrid` or `ollama`.
+     - Populated `#mapper-ollama-model` from `/api/system/info` (`ollama_models` + `recommended_ollama_models`) with Thai GPU/RAM labels, `[ติดตั้งแล้ว]` / `[ยังไม่ได้โหลด]` status tags, additional installed models, and auto-selection preferring `granite3.2-vision:2b` if installed, else `qwen2.5vl:3b` if installed, else `granite3.2-vision:2b`.
+     - Sent `ollama_model` in `POST /api/sheets/{id}/ocr/start` and single-zone `POST /api/sheets/{id}/zones/{zone_id}/ocr` when engine is `hybrid` or `ollama`.
+     - Bumped static asset URLs (`styles.css`, `canvas_zones.js`, `app.js`) to `?v=13`.
+  3. **1-Click Windows Script (`scripts/install_ollama_2b_gpu.bat`):**
+     - Added pure-ASCII `cmd.exe`-safe installer checking `ollama` on `PATH` or `%LOCALAPPDATA%\Programs\Ollama\ollama.exe`, warning to run `scripts\install_ollama_gpu.bat` first if missing, setting `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_NUM_PARALLEL=1`, starting Ollama if not running, running `ollama pull granite3.2-vision:2b`, sending a tiny warm-up request (`num_ctx: 1024`, `num_predict: 1`), and printing `ollama ps`.
+  4. **Tests (`tests/test_api_and_image.py`):**
+     - Updated `test_frontend_static_assets_served` for `?v=13`, `mapper-ollama-model-wrap`, `mapper-ollama-model`, and model labels.
+     - Added `test_ollama_model_selection_and_system_info` covering `list_installed_ollama_models()`, `get_ocr_engine()` pass-through for `ollama` and `hybrid`, explicit vs default `is_available()`, `GET /api/system/info`, `POST /api/sheets/{id}/ocr`, and `POST /api/sheets/{id}/zones/{zone_id}/ocr`.
+- **Verification:** `scripts/install_ollama_2b_gpu.bat` confirmed pure ASCII (2,500 bytes); `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**33 passed, 0 failed**, `3.72s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.

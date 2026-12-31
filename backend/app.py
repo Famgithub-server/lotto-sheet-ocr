@@ -41,11 +41,13 @@ from .database import Database
 from .image_ops import detect_grid, save_uncertain_mini_strip, save_zone_strip, slice_zone_rows
 from .inbox_watcher import InboxWatcher, import_image_file
 from .ocr_engine import (
+    RECOMMENDED_OLLAMA_MODELS,
     HybridLocalOCREngine,
     OCREngineUnavailableError,
     OCRResult,
     get_ocr_engine,
     get_ollama_runtime_status,
+    list_installed_ollama_models,
     list_ocr_engines,
 )
 
@@ -130,6 +132,7 @@ class OCRRunRequest(BaseModel):
     engine: str = config.DEFAULT_OCR_ENGINE
     skip_blank: bool = True
     ink_threshold: float = 0.008
+    ollama_model: str | None = None
 
 
 class EntryUpdateItem(BaseModel):
@@ -307,6 +310,7 @@ def _execute_sheet_ocr(
     progress_cb: Callable[[int, int, str, int, int], None] | None = None,
     only_zone_id: int | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    ollama_model: str | None = None,
 ) -> dict[str, Any]:
     """Shared OCR execution helper for sync, background-job, and single-zone OCR."""
     sheet = db.get_sheet(sheet_id)
@@ -328,7 +332,7 @@ def _execute_sheet_ocr(
         raise HTTPException(status_code=404, detail="Stored sheet image file is missing.")
 
     try:
-        engine = get_ocr_engine(engine_name)
+        engine = get_ocr_engine(engine_name, ollama_model=ollama_model)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -693,6 +697,8 @@ def create_app(
             "default_ocr_engine": config.DEFAULT_OCR_ENGINE,
             "ollama_url": config.OLLAMA_BASE_URL,
             "ollama_model": config.OLLAMA_MODEL,
+            "ollama_models": list_installed_ollama_models(config.OLLAMA_BASE_URL),
+            "recommended_ollama_models": list(RECOMMENDED_OLLAMA_MODELS),
             "ollama_runtime": get_ollama_runtime_status(config.OLLAMA_BASE_URL),
             "ocr_engines": list_ocr_engines(),
             "default_rule_set_id": default_rule["id"] if default_rule else None,
@@ -1237,6 +1243,7 @@ def create_app(
             skip_blank=req.skip_blank,
             ink_threshold=req.ink_threshold,
             only_zone_id=zone_id,
+            ollama_model=req.ollama_model,
         )
 
     # ------------------------------------------------------------------
@@ -1250,6 +1257,7 @@ def create_app(
             payload.engine,
             skip_blank=payload.skip_blank,
             ink_threshold=payload.ink_threshold,
+            ollama_model=payload.ollama_model,
         )
 
     @app.post("/api/sheets/{sheet_id}/ocr/start")
@@ -1267,7 +1275,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Stored sheet image file is missing.")
 
         try:
-            engine = get_ocr_engine(payload.engine)
+            engine = get_ocr_engine(payload.engine, ollama_model=payload.ollama_model)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1336,6 +1344,7 @@ def create_app(
                     ink_threshold=payload.ink_threshold,
                     progress_cb=_progress_cb,
                     cancel_check=_cancel_check,
+                    ollama_model=payload.ollama_model,
                 )
                 with app.state.ocr_jobs_lock:
                     job = app.state.ocr_jobs.get(sheet_id)

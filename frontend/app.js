@@ -72,6 +72,76 @@
     mock: "mock (โหมดทดสอบ)",
   };
 
+  const OLLAMA_MODEL_LABELS = {
+    "granite3.2-vision:2b": "granite3.2-vision:2b (2.4GB — แนะนำ 100% GPU GTX 1650)",
+    "qwen2.5vl:3b": "qwen2.5vl:3b (3.2GB — แม่นสูง แต่อาจแชร์ RAM)",
+  };
+
+  function isOllamaEngine(engineName) {
+    return engineName === "hybrid" || engineName === "ollama";
+  }
+
+  function updateOllamaModelVisibility() {
+    const wrap = $("mapper-ollama-model-wrap");
+    const sel = $("mapper-ocr-engine");
+    if (!wrap || !sel) return;
+    wrap.classList.toggle("hidden", !isOllamaEngine(sel.value));
+  }
+
+  function getSelectedOllamaModel(engineName) {
+    if (!isOllamaEngine(engineName)) return null;
+    const modelSel = $("mapper-ollama-model");
+    if (!modelSel || !modelSel.value) return null;
+    return modelSel.value.trim() || null;
+  }
+
+  function populateOllamaModelSelect(installedModels, recommendedModels) {
+    const modelSel = $("mapper-ollama-model");
+    if (!modelSel) return;
+    const installed = Array.isArray(installedModels) ? installedModels.filter(Boolean) : [];
+    const recommended = Array.isArray(recommendedModels) && recommendedModels.length
+      ? recommendedModels
+      : ["granite3.2-vision:2b", "qwen2.5vl:3b"];
+
+    const installedSet = new Set(installed);
+    const seen = new Set();
+    const orderedModels = [];
+    for (const m of recommended) {
+      if (!seen.has(m)) {
+        seen.add(m);
+        orderedModels.push(m);
+      }
+    }
+    for (const m of installed) {
+      if (!seen.has(m)) {
+        seen.add(m);
+        orderedModels.push(m);
+      }
+    }
+
+    const isInstalled = (name) =>
+      installedSet.has(name) ||
+      (name.includes(":") ? false : installed.some((m) => m.startsWith(`${name}:`)));
+
+    let preferred = "granite3.2-vision:2b";
+    if (isInstalled("granite3.2-vision:2b")) {
+      preferred = "granite3.2-vision:2b";
+    } else if (isInstalled("qwen2.5vl:3b")) {
+      preferred = "qwen2.5vl:3b";
+    } else if (!orderedModels.includes(preferred) && orderedModels.length) {
+      preferred = orderedModels[0];
+    }
+
+    modelSel.innerHTML = orderedModels
+      .map((name) => {
+        const label = OLLAMA_MODEL_LABELS[name] || name;
+        const statusTag = isInstalled(name) ? "[ติดตั้งแล้ว]" : "[ยังไม่ได้โหลด]";
+        const selectedAttr = name === preferred ? "selected" : "";
+        return `<option value="${esc(name)}" ${selectedAttr}>${esc(label)} ${statusTag}</option>`;
+      })
+      .join("");
+  }
+
   // -------------------------------------------------------------------------
   // Helpers: DOM, Escaping, Formatting, Toast, API
   // -------------------------------------------------------------------------
@@ -338,6 +408,8 @@
         const firstOk = engines.find((e) => e.available);
         if (firstOk) sel.value = firstOk.name;
       }
+      populateOllamaModelSelect(info.ollama_models, info.recommended_ollama_models);
+      updateOllamaModelVisibility();
     } catch (err) {
       const lanPill = $("pill-lan-url");
       if (lanPill) {
@@ -1019,6 +1091,8 @@
       });
     }
 
+    $("mapper-ocr-engine").addEventListener("change", updateOllamaModelVisibility);
+
     // Save Zones & Run OCR (Async Background Job with Live Progress & ETA)
     $("btn-save-and-ocr").addEventListener("click", async () => {
       if (!state.activeZones.length) {
@@ -1049,9 +1123,12 @@
         await saveZonesToBackend();
         const engine = $("mapper-ocr-engine").value || "rapidocr";
         const skipBlank = $("mapper-skip-blank").checked;
+        const ollamaModel = getSelectedOllamaModel(engine);
+        const ocrPayload = { engine, skip_blank: skipBlank };
+        if (ollamaModel) ocrPayload.ollama_model = ollamaModel;
         const startRes = await apiFetch(`/api/sheets/${targetSheetId}/ocr/start`, {
           method: "POST",
-          body: JSON.stringify({ engine, skip_blank: skipBlank }),
+          body: JSON.stringify(ocrPayload),
         });
 
         updateOcrProgressUI({
@@ -2152,12 +2229,15 @@
           (state.activeSheet && state.activeSheet.ocr_engine) ||
           "rapidocr";
         const skipBlank = $("mapper-skip-blank") ? $("mapper-skip-blank").checked : true;
+        const ollamaModel = getSelectedOllamaModel(engine);
+        const ocrPayload = { engine, skip_blank: skipBlank };
+        if (ollamaModel) ocrPayload.ollama_model = ollamaModel;
         reocrBtn.disabled = true;
         reocrBtn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>กำลังอ่าน...</span>';
         try {
           const res = await apiFetch(`/api/sheets/${state.activeSheetId}/zones/${zoneId}/ocr`, {
             method: "POST",
-            body: JSON.stringify({ engine, skip_blank: skipBlank }),
+            body: JSON.stringify(ocrPayload),
           });
           state.activeSheet = res.sheet || state.activeSheet;
           state.activeEntries = res.entries || [];

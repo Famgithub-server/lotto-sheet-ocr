@@ -259,9 +259,11 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css?v=12" in index_res.text
-        assert "/static/canvas_zones.js?v=12" in index_res.text
-        assert "/static/app.js?v=12" in index_res.text
+        assert "/static/styles.css?v=13" in index_res.text
+        assert "/static/canvas_zones.js?v=13" in index_res.text
+        assert "/static/app.js?v=13" in index_res.text
+        assert "mapper-ollama-model-wrap" in index_res.text
+        assert "mapper-ollama-model" in index_res.text
         assert "btn-export-draw-xlsx" in index_res.text
         assert "btn-copy-draw-line" in index_res.text
         assert "draw-summary-customers-tbody" in index_res.text
@@ -288,6 +290,9 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         assert "RapidOCR (แนะนำ — เร็วสุด ~2–5 วิ/แผ่น)" in app_js
         assert "Hybrid: RapidOCR + Ollama เฉพาะช่องไม่ชัวร์ (แนะนำ — แม่น+ไว)" in app_js
         assert "Ollama qwen2.5vl:3b (ช้าบนการ์ดจอ 4GB — แนะนำใช้เฉพาะอ่านซ้ำ 1 โซน)" in app_js
+        assert "granite3.2-vision:2b (2.4GB — แนะนำ 100% GPU GTX 1650)" in app_js
+        assert "qwen2.5vl:3b (3.2GB — แม่นสูง แต่อาจแชร์ RAM)" in app_js
+        assert "ollama_model" in app_js
         assert "mock (โหมดทดสอบ)" in app_js
         assert 'engines.find((e) => e.name === "rapidocr" && e.available)' in app_js
         assert "data-open-draw-sheet" in app_js
@@ -2194,3 +2199,172 @@ def test_draw_summary_by_customer_winners_and_xlsx_export(
         assert wb["รายการถูกรางวัล"].max_row == 2  # header + 1 winner
         assert wb["สรุปตามลูกค้า"].cell(2, 1).value == "Ann"
         assert wb["รายการถูกรางวัล"].cell(2, 4).value == "123"
+
+
+def test_ollama_model_selection_and_system_info(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Ollama model listing, explicit vs default availability, and OCR endpoint pass-through."""
+    from unittest.mock import MagicMock, patch
+
+    from backend.ocr_engine import (
+        RECOMMENDED_OLLAMA_MODELS,
+        HybridLocalOCREngine,
+        OCRResult,
+        OllamaVLMEngine,
+        RapidOCREngine,
+        ZoneOCRRow,
+        get_ocr_engine,
+        list_installed_ollama_models,
+    )
+    from decimal import Decimal
+
+    assert RECOMMENDED_OLLAMA_MODELS == ("granite3.2-vision:2b", "qwen2.5vl:3b")
+
+    # 1. Direct factory checks
+    ollama_eng = get_ocr_engine("ollama", ollama_model="granite3.2-vision:2b")
+    assert isinstance(ollama_eng, OllamaVLMEngine)
+    assert ollama_eng.model == "granite3.2-vision:2b"
+
+    hybrid_eng = get_ocr_engine("hybrid", ollama_model="granite3.2-vision:2b")
+    assert isinstance(hybrid_eng, HybridLocalOCREngine)
+    assert hybrid_eng.ollama.model == "granite3.2-vision:2b"
+
+    # 2. Availability checks with mocked /api/tags returning only granite3.2-vision:2b
+    def _make_tags_client(models_payload: list[dict[str, str]]) -> MagicMock:
+        resp = MagicMock()
+        resp.json.return_value = {"models": models_payload}
+        resp.raise_for_status.return_value = None
+        client = MagicMock()
+        client.__enter__.return_value = client
+        client.__exit__.return_value = False
+        client.get.return_value = resp
+        return client
+
+    with patch(
+        "backend.ocr_engine.httpx.Client",
+        return_value=_make_tags_client([{"name": "granite3.2-vision:2b"}]),
+    ):
+        assert list_installed_ollama_models() == ["granite3.2-vision:2b"]
+
+        default_eng = OllamaVLMEngine()
+        ok_def, msg_def = default_eng.is_available()
+        assert ok_def is True
+        assert "granite3.2-vision:2b" in msg_def
+        assert default_eng.model == "granite3.2-vision:2b"
+
+        explicit_qwen = OllamaVLMEngine(model="qwen2.5vl:3b")
+        ok_exp, msg_exp = explicit_qwen.is_available()
+        assert ok_exp is False
+        assert "qwen2.5vl:3b" in msg_exp
+
+        explicit_granite = OllamaVLMEngine(model="granite3.2-vision:2b")
+        ok_g, msg_g = explicit_granite.is_available()
+        assert ok_g is True
+        assert "granite3.2-vision:2b" in msg_g
+
+    # Connection error returns []
+    failing_client = MagicMock()
+    failing_client.__enter__.return_value = failing_client
+    failing_client.__exit__.return_value = False
+    failing_client.get.side_effect = RuntimeError("connection refused")
+    with patch("backend.ocr_engine.httpx.Client", return_value=failing_client):
+        assert list_installed_ollama_models() == []
+
+    # 3. API integration: /api/system/info + POST /api/sheets/{id}/ocr + single-zone OCR
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    sample_file = _create_synthetic_sheet(tmp_path / "model_sel_sheet.png", num_pairs=1, num_rows=2)
+
+    with TestClient(app) as client:
+        with patch(
+            "backend.ocr_engine.httpx.Client",
+            return_value=_make_tags_client([{"name": "granite3.2-vision:2b"}, {"name": "llava:7b"}]),
+        ):
+            info = client.get("/api/system/info").json()
+        assert info["recommended_ollama_models"] == ["granite3.2-vision:2b", "qwen2.5vl:3b"]
+        assert info["ollama_models"] == ["granite3.2-vision:2b", "llava:7b"]
+
+        with sample_file.open("rb") as fh:
+            sheet = client.post(
+                "/api/sheets/upload",
+                files={"file": ("model_sel_sheet.png", fh, "image/png")},
+                data={"customer_name": "ModelTest"},
+            ).json()
+        sid = sheet["id"]
+        zid = client.post(
+            f"/api/sheets/{sid}/zones",
+            json={
+                "zones": [
+                    {
+                        "label": "Z1",
+                        "category": "ท้ายที่ 1",
+                        "x": 0.08,
+                        "y": 0.13,
+                        "w": 0.84,
+                        "h": 0.78,
+                        "split_ratio": 0.5,
+                    }
+                ]
+            },
+        ).json()["zones"][0]["id"]
+
+        seen_models: list[str] = []
+
+        def fake_strip(self, _strip_path, **_kwargs):
+            seen_models.append(self.model)
+            return [
+                ZoneOCRRow(0, "123", "100", "123", "100", Decimal("0.92")),
+                ZoneOCRRow(1, "456", "200", "456", "200", Decimal("0.92")),
+            ]
+
+        with (
+            patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
+            patch.object(OllamaVLMEngine, "recognize_zone_strip", autospec=True, side_effect=fake_strip),
+        ):
+            res_ollama = client.post(
+                f"/api/sheets/{sid}/ocr",
+                json={"engine": "ollama", "ollama_model": "granite3.2-vision:2b", "skip_blank": False},
+            )
+            assert res_ollama.status_code == 200
+            assert seen_models == ["granite3.2-vision:2b"]
+
+        seen_models.clear()
+        with (
+            patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
+            patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
+            patch.object(
+                RapidOCREngine,
+                "recognize_zone_pair",
+                return_value=(
+                    OCRResult("1", "1", Decimal("0.30")),
+                    OCRResult("10", "10", Decimal("0.90")),
+                ),
+            ),
+            patch.object(OllamaVLMEngine, "recognize_zone_strip", autospec=True, side_effect=fake_strip),
+        ):
+            res_hybrid = client.post(
+                f"/api/sheets/{sid}/ocr",
+                json={"engine": "hybrid", "ollama_model": "granite3.2-vision:2b", "skip_blank": False},
+            )
+            assert res_hybrid.status_code == 200
+            assert seen_models == ["granite3.2-vision:2b"]
+
+        seen_models.clear()
+        with (
+            patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
+            patch.object(OllamaVLMEngine, "recognize_zone_strip", autospec=True, side_effect=fake_strip),
+        ):
+            res_zone = client.post(
+                f"/api/sheets/{sid}/zones/{zid}/ocr",
+                json={"engine": "ollama", "ollama_model": "granite3.2-vision:2b", "skip_blank": False},
+            )
+            assert res_zone.status_code == 200
+            assert seen_models == ["granite3.2-vision:2b"]

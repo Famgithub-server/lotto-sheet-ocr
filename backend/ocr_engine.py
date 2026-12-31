@@ -27,6 +27,40 @@ import numpy as np
 from .config import OLLAMA_BASE_URL, OLLAMA_MODEL, OLLAMA_TIMEOUT_SECONDS
 from .image_ops import read_image
 
+RECOMMENDED_OLLAMA_MODELS: tuple[str, ...] = ("granite3.2-vision:2b", "qwen2.5vl:3b")
+
+
+def list_installed_ollama_models(base_url: str = OLLAMA_BASE_URL) -> list[str]:
+    """Query Ollama ``/api/tags`` and return installed model names, or ``[]`` on error."""
+    try:
+        with httpx.Client(timeout=2.0) as client:
+            resp = client.get(f"{base_url.rstrip('/')}/api/tags")
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception:
+        return []
+    raw_models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(raw_models, list):
+        return []
+    names: list[str] = []
+    for item in raw_models:
+        if isinstance(item, dict):
+            name = str(item.get("name") or item.get("model") or "").strip()
+            if name:
+                names.append(name)
+    return names
+
+
+def _ollama_model_installed(target: str, installed: list[str]) -> bool:
+    """Return True if ``target`` matches one of the installed Ollama model names."""
+    t = target.strip()
+    if not t:
+        return False
+    if ":" in t:
+        return any(m == t for m in installed)
+    base = t.split(":", 1)[0]
+    return any(m == t or m.startswith(f"{base}:") for m in installed)
+
 _THAI_TO_ARABIC = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 _LOOKALIKE_DIGITS = str.maketrans(
     {
@@ -404,11 +438,12 @@ class OllamaVLMEngine(OCREngine):
     def __init__(
         self,
         base_url: str = OLLAMA_BASE_URL,
-        model: str = OLLAMA_MODEL,
+        model: str | None = None,
         timeout: float = OLLAMA_TIMEOUT_SECONDS,
     ) -> None:
         self.base_url = base_url.rstrip("/")
-        self.model = model
+        self._explicit_model = bool(model and str(model).strip())
+        self.model = str(model).strip() if self._explicit_model else OLLAMA_MODEL
         self.timeout = timeout
 
     def is_available(self) -> tuple[bool, str]:
@@ -416,9 +451,27 @@ class OllamaVLMEngine(OCREngine):
             with httpx.Client(timeout=2.0) as client:
                 resp = client.get(f"{self.base_url}/api/tags")
                 resp.raise_for_status()
-                models = [m.get("name", "") for m in resp.json().get("models", [])]
-                if any(m == self.model or m.startswith(self.model.split(":")[0]) for m in models):
+                models = [
+                    str(m.get("name") or m.get("model") or "").strip()
+                    for m in resp.json().get("models", [])
+                    if isinstance(m, dict)
+                ]
+                models = [m for m in models if m]
+                if _ollama_model_installed(self.model, models):
                     return (True, f"Ollama ready with model '{self.model}'.")
+                if not self._explicit_model:
+                    for candidate in RECOMMENDED_OLLAMA_MODELS:
+                        if _ollama_model_installed(candidate, models):
+                            matched = next(
+                                (
+                                    m
+                                    for m in models
+                                    if _ollama_model_installed(candidate, [m])
+                                ),
+                                candidate,
+                            )
+                            self.model = matched
+                            return (True, f"Ollama ready with model '{self.model}'.")
                 return (
                     False,
                     f"Ollama is running at {self.base_url}, but model '{self.model}' is not pulled. "
@@ -714,14 +767,21 @@ class MockOCREngine(OCREngine):
         return OCRResult(text=clean_digits(raw), raw_text=raw, confidence=Decimal("0.9900"))
 
 
-def get_ocr_engine(name: str, **kwargs: Any) -> OCREngine:
+def get_ocr_engine(name: str, ollama_model: str | None = None, **kwargs: Any) -> OCREngine:
     """Instantiate an OCR engine by name."""
     key = (name or "rapidocr").strip().lower()
+    cleaned_model = (
+        ollama_model.strip() if isinstance(ollama_model, str) and ollama_model.strip() else None
+    )
     if key == "rapidocr":
         return RapidOCREngine()
     if key in ("ollama", "qwen", "qwen2.5vl", "ollama_vlm"):
+        if cleaned_model is not None:
+            kwargs = {**kwargs, "model": cleaned_model}
         return OllamaVLMEngine(**kwargs)
     if key in ("hybrid", "hybrid_local"):
+        if cleaned_model is not None:
+            return HybridLocalOCREngine(ollama=OllamaVLMEngine(model=cleaned_model), **kwargs)
         return HybridLocalOCREngine(**kwargs)
     if key == "mock":
         return MockOCREngine(**kwargs)
