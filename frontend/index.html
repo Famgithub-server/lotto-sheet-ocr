@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ระบบอ่านโพยหวย &amp; คำนวณยอด (Lotto Sheet OCR)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=11">
+  <link rel="stylesheet" href="/static/styles.css?v=12">
 </head>
 <body>
   <!-- Top Navigation Bar -->
@@ -653,8 +653,10 @@
       <div class="card draw-summary-card" id="draw-summary-card">
         <div class="card-header">
           <h2>สรุปยอดรวมทั้งงวด (<span id="draw-summary-title">ยังไม่เลือกงวด</span>)</h2>
-          <div class="inline-controls">
+          <div class="inline-controls draw-summary-actions">
             <span class="muted-text" id="draw-summary-counts">0 แผ่น</span>
+            <a class="btn btn-success btn-sm disabled-link" id="btn-export-draw-xlsx" href="#" download aria-disabled="true">ดาวน์โหลด Excel ทั้งงวด (.xlsx)</a>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-copy-draw-line" disabled>คัดลอกสรุปส่ง LINE</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-draw-summary">รีเฟรชสรุป</button>
           </div>
         </div>
@@ -683,6 +685,29 @@
           </div>
         </div>
 
+        <h3 class="section-subhead draw-summary-subhead">1. สรุปแยกตามลูกค้า (ใครซื้อเท่าไหร่ / ถูกเท่าไหร่ / สุทธิเท่าไหร่)</h3>
+        <div class="table-wrap">
+          <table class="data-table compact-table">
+            <thead>
+              <tr>
+                <th>ลูกค้า</th>
+                <th class="num">จำนวนใบ</th>
+                <th class="num">ยอดซื้อ</th>
+                <th class="num">ส่วนลด</th>
+                <th class="num">ยอดสุทธิ</th>
+                <th class="num">ถูก (ขา)</th>
+                <th class="num">ยอดถูกรางวัล</th>
+                <th class="num">สุทธิลูกค้า</th>
+                <th class="num">สุทธิเจ้ามือ</th>
+              </tr>
+            </thead>
+            <tbody id="draw-summary-customers-tbody">
+              <tr><td colspan="9" class="empty-cell">เลือกงวดด้านบนเพื่อดูสรุปแยกตามลูกค้า</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3 class="section-subhead draw-summary-subhead">2. สรุปแยกตามใบ (ใบไหนของใคร / เลขที่ถูก / ยอดถูกเท่าไหร่)</h3>
         <div class="table-wrap">
           <table class="data-table compact-table">
             <thead>
@@ -690,18 +715,39 @@
                 <th>แผ่น</th>
                 <th>ลูกค้า</th>
                 <th>สถานะ</th>
-                <th class="num">ถูกรางวัล</th>
+                <th>เลขที่ถูกรางวัล</th>
                 <th class="num">ยอดซื้อ</th>
                 <th class="num">ส่วนลด</th>
                 <th class="num">ยอดสุทธิ</th>
                 <th class="num">เงินรางวัล</th>
                 <th class="num">กำไร/ขาดทุนเจ้ามือ</th>
+                <th class="actions-col">เปิดดู</th>
               </tr>
             </thead>
             <tbody id="draw-summary-tbody">
-              <tr><td colspan="9" class="empty-cell">เลือกงวดด้านบนเพื่อดูสรุปยอดรวมทั้งงวด</td></tr>
+              <tr><td colspan="10" class="empty-cell">เลือกงวดด้านบนเพื่อดูสรุปยอดรวมทั้งงวด</td></tr>
             </tbody>
           </table>
+        </div>
+
+        <div id="draw-summary-winners-section" class="draw-summary-winners-section hidden">
+          <h3 class="section-subhead draw-summary-subhead">3. รายการถูกรางวัลทั้งหมดในงวดนี้</h3>
+          <div class="table-wrap">
+            <table class="data-table compact-table">
+              <thead>
+                <tr>
+                  <th>ใบ</th>
+                  <th>ลูกค้า</th>
+                  <th>ประเภท</th>
+                  <th>เลขที่ถูก</th>
+                  <th class="num">ยอดแทง</th>
+                  <th>สูตรคำนวณ</th>
+                  <th class="num">เงินรางวัล</th>
+                </tr>
+              </thead>
+              <tbody id="draw-summary-winners-tbody"></tbody>
+            </table>
+          </div>
         </div>
       </div>
     </section>
@@ -774,7 +820,7 @@
     </div>
   </div>
 
-  <script src="/static/canvas_zones.js?v=11"></script>
-  <script src="/static/app.js?v=11"></script>
+  <script src="/static/canvas_zones.js?v=12"></script>
+  <script src="/static/app.js?v=12"></script>
 </body>
 </html>

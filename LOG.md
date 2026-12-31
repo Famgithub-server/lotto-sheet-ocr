@@ -525,3 +525,39 @@
      - Updated `test_frontend_static_assets_served` to assert `?v=11`, `metric-review-count`, `ควรเช็กซ้ำ`, `entry-row-warn`, `data-has-warn`, `LOW_CONF_THRESHOLD = 0.88`, `ไม่ค่อยมั่นใจ`, `.input-warn`, and `.low-conf-badge`.
 - **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**30 passed, 0 failed**, `2.62s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.
+
+---
+
+## 2026-12-31 — Session 1 (Mini-Strip Hybrid Ollama Speedup + Per-Customer/Per-Sheet Winners Settlement)
+
+- **Active Model:** Gemini Neon (Medium) *(Architect)*
+- **User Request:**
+  1. Separate/report clearly **which sheet & which customer won how much** across a draw period.
+  2. Keep **Ollama's high accuracy** without the 2–5 minute latency on a 4 GB GTX 1650 (`GPU 1525 / RAM 1499 MB`).
+- **Architectural Breakthrough:**
+  - Instead of sending an entire 18-row tall column strip (~1,200 vision tokens) to Ollama in `hybrid` mode, stitch **ONLY the 2–6 failed/uncertain rows** into a tiny compact mini-strip (`max_width=280`, max 6 rows/chunk, `num_predict=160`). That cuts vision tokens and output tokens by ~10x–15x, bringing Ollama hybrid fallback down to seconds even with 50/50 GPU/RAM split!
+  - Upgrade `GET /api/draws/{draw_id}/summary` with `by_customer`, per-sheet `winners` detail, and `all_winners`, add `GET /api/draws/{draw_id}/export/xlsx` (3-sheet Excel settlement workbook), and add Per-Customer/Per-Sheet Winners UI + Copy-for-LINE summary in Tab 4 (`?v=12`).
+- **Delegated to:** `Gemini Helium (High)`.
+
+---
+
+## 2026-12-31 — Session 1 (Mini-Strip Hybrid Ollama & Per-Customer/Per-Sheet Settlement Complete)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Changes (Cache-Busted to `?v=12`):**
+  1. **Ultra-Fast Mini-Strip `Hybrid` Ollama Fallback (`backend/image_ops.py`, `backend/ocr_engine.py`, `backend/app.py`, `frontend/app.js`):**
+     - Added `save_uncertain_mini_strip(row_crop_pairs, output_path, max_width=280, row_height=44)` in `backend/image_ops.py` with CLAHE ink enhancement, 24px crisp index gutter (`0`, `1`, ...), 1px vertical number/price divider, 1px horizontal row separators, and exact `<= 280px` width.
+     - Added optional `num_predict: int | None = None` to `OCREngine.recognize_zone_strip()`, `OllamaVLMEngine._call_generate()` (default `384`), and `OllamaVLMEngine.recognize_zone_strip()`.
+     - Refactored `hybrid` execution in `_execute_sheet_ocr()` (`backend/app.py`) to run multi-core `RapidOCR` first, gather sorted `uncertain_indices`, chunk them into batches of at most `HYBRID_MINI_STRIP_MAX_ROWS = 6`, stitch only those chunk rows via `save_uncertain_mini_strip()`, invoke `recognize_zone_strip(..., expected_rows=len(chunk), expected_digits=expected_digits, num_predict=min(220, max(96, len(chunk) * 32)))` inside `try/except` (preserving RapidOCR fallback and recording per-chunk errors), and map chunk results back by valid `sr.row_index` (else positional) to the exact original row indices.
+     - Updated `OCR_ENGINE_LABELS.hybrid` in `frontend/app.js` to `"Hybrid: RapidOCR + Ollama เฉพาะช่องไม่ชัวร์ (แนะนำ — แม่น+ไว)"`.
+  2. **Per-Customer & Per-Sheet Winners Settlement Report + Excel Export + Copy-for-LINE (`backend/database.py`, `backend/app.py`, `frontend/`):**
+     - Upgraded `Database.get_draw_summary(draw_id)` to keep all existing fields while enriching `by_sheet` with `winners` (`category`, `number`, `calculation_type`, `base_amount`, `formula_text`, `payout_amount`) and `winning_records`, adding `by_customer` (blank customer names normalized to `"ไม่ระบุชื่อ"`, sorted by `total_payout` desc then `total_gross` desc, exact `Decimal` strings), and adding flat `all_winners`.
+     - Added `GET /api/draws/{draw_id}/export/xlsx` exporting a 3-sheet `openpyxl` workbook (`สรุปตามลูกค้า`, `สรุปแยกตามใบ`, `รายการถูกรางวัล`).
+     - Upgraded Tab 4 `#draw-summary-card` (`frontend/index.html`, `frontend/styles.css`, `frontend/app.js` — `?v=12`): added **"ดาวน์โหลด Excel ทั้งงวด (.xlsx)"** and **"คัดลอกสรุปส่ง LINE"** buttons (Clipboard API + HTTP LAN `execCommand("copy")` fallback), plus 3 tables (per-customer rollup, per-sheet breakdown with winning-number chips and 1-click **"เปิดใบนี้"** jumping to Tab 3, and all-winners breakdown shown when `all_winners.length > 0`) with warm gold/green winner row highlighting (`.row-winner`, `.win-chip`).
+  3. **Tests (`tests/test_api_and_image.py`):**
+     - Updated `test_frontend_static_assets_served` for `?v=12`, new hybrid label, and settlement UI elements.
+     - Updated `test_hybrid_mode_uses_at_most_one_strip_per_zone_and_cancel_ocr` Case B for mini-strip `expected_rows=1` and `num_predict=96`.
+     - Added `test_mini_strip_dimensions_and_hybrid_chunking` (verifying `width <= 280`, chunking 8 uncertain rows into `6` + `2`, `num_predict=192` / `96`, out-of-order `row_index` mapping, and untouched confident RapidOCR rows).
+     - Added `test_draw_summary_by_customer_winners_and_xlsx_export` (multi-sheet / multi-customer including blank-name normalization, `by_customer`, per-sheet `winners`, `all_winners`, and 3-sheet `.xlsx` export).
+- **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**32 passed, 0 failed**, `3.55s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.

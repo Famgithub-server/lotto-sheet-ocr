@@ -51,6 +51,7 @@
     lastErrorCursor: -1,
     selectedDrawId: null,
     selectedDrawDetail: null,
+    selectedDrawSummary: null,
     selectedRuleId: null,
     mapper: null,
     selectedZoneIndex: -1,
@@ -66,7 +67,7 @@
 
   const OCR_ENGINE_LABELS = {
     rapidocr: "RapidOCR (แนะนำ — เร็วสุด ~2–5 วิ/แผ่น)",
-    hybrid: "Hybrid: RapidOCR + Ollama (ช้าบนการ์ดจอ 4GB)",
+    hybrid: "Hybrid: RapidOCR + Ollama เฉพาะช่องไม่ชัวร์ (แนะนำ — แม่น+ไว)",
     ollama: "Ollama qwen2.5vl:3b (ช้าบนการ์ดจอ 4GB — แนะนำใช้เฉพาะอ่านซ้ำ 1 โซน)",
     mock: "mock (โหมดทดสอบ)",
   };
@@ -2467,11 +2468,81 @@
     }
   }
 
+  function formatDrawSummaryForLine(summary) {
+    if (!summary || !summary.draw) return "";
+    const d = summary.draw;
+    const title = d.label ? `${d.draw_date} (${d.label})` : d.draw_date;
+    const lines = [`📊 สรุปยอดงวด ${title}`];
+    if (d.prize_1st_last3 || d.prize_bottom_2) {
+      const p3 = d.prize_1st_last3 || "-";
+      const p2b = d.prize_bottom_2 || "-";
+      lines.push(`🏆 ผลรางวัล: 3บน ${p3} | 2ล่าง ${p2b}`);
+    }
+    lines.push(
+      `รวมทั้งงวด: ${summary.sheet_count} ใบ (คำนวณแล้ว ${summary.calculated_sheet_count} ใบ)`,
+      `ยอดซื้อ: ${fmtNumberStr(summary.total_gross)} | ส่วนลด: ${fmtNumberStr(summary.total_discount)} | สุทธิ: ${fmtNumberStr(summary.total_net_cost)}`,
+      `ยอดถูกรางวัลรวม: ${fmtNumberStr(summary.total_payout)} บาท (${summary.winning_records} ขา)`
+    );
+    const agentCents = toCents(summary.agent_net_result);
+    lines.push(
+      `สรุปเจ้ามือ: ${agentCents >= 0n ? "กำไร +" : "จ่ายเพิ่ม "}${fmtNumberStr(summary.agent_net_result)} บาท`
+    );
+
+    const customers = summary.by_customer || [];
+    if (customers.length) {
+      lines.push("", "👤 สรุปแยกตามลูกค้า:");
+      for (const c of customers) {
+        const custNetCents = toCents(c.customer_net_result);
+        const netLabel =
+          custNetCents > 0n
+            ? `ได้คืน +${fmtNumberStr(c.customer_net_result)}`
+            : `จ่าย ${fmtNumberStr(c.customer_net_result)}`;
+        const winTag = c.winning_records > 0 ? ` 🎉ถูก ${fmtNumberStr(c.total_payout)}` : " (ไม่ถูก)";
+        lines.push(
+          `• ${c.customer_name} (${c.sheet_count} ใบ): ซื้อ ${fmtNumberStr(c.total_gross)} | สุทธิ ${fmtNumberStr(c.total_net_cost)}${winTag} | ${netLabel}`
+        );
+        for (const s of c.sheets || []) {
+          if (s.winners && s.winners.length) {
+            const nums = s.winners
+              .map((w) => `${w.category} ${w.number}=${fmtNumberStr(w.payout_amount)}`)
+              .join(", ");
+            lines.push(`   - ใบ #${s.sheet_id}: ถูก ${nums}`);
+          }
+        }
+      }
+    }
+    return lines.join("\n");
+  }
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    // Fallback for plain HTTP LAN URLs (e.g. http://192.168.1.x:8000)
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    if (!ok) throw new Error("เบราว์เซอร์ไม่อนุญาตให้คัดลอกอัตโนมัติ");
+  }
+
   function renderDrawSummary(summary) {
+    state.selectedDrawSummary = summary || null;
     const titleEl = $("draw-summary-title");
     const countsEl = $("draw-summary-counts");
     const tbody = $("draw-summary-tbody");
+    const custTbody = $("draw-summary-customers-tbody");
+    const winnersSec = $("draw-summary-winners-section");
+    const winnersTbody = $("draw-summary-winners-tbody");
     const profitCard = $("dsum-profit-card");
+    const exportBtn = $("btn-export-draw-xlsx");
+    const copyBtn = $("btn-copy-draw-line");
 
     if (!summary || !summary.draw) {
       titleEl.textContent = "ยังไม่เลือกงวด";
@@ -2483,13 +2554,31 @@
       $("dsum-profit").textContent = "0";
       $("dsum-profit-sub").textContent = "";
       profitCard.classList.remove("kpi-ok", "kpi-err");
-      tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">เลือกงวดด้านบนเพื่อดูสรุปยอดรวมทั้งงวด</td></tr>';
+      if (exportBtn) {
+        exportBtn.href = "#";
+        exportBtn.classList.add("disabled-link");
+        exportBtn.setAttribute("aria-disabled", "true");
+      }
+      if (copyBtn) copyBtn.disabled = true;
+      if (custTbody) {
+        custTbody.innerHTML = '<tr><td colspan="9" class="empty-cell">เลือกงวดด้านบนเพื่อดูสรุปแยกตามลูกค้า</td></tr>';
+      }
+      tbody.innerHTML = '<tr><td colspan="10" class="empty-cell">เลือกงวดด้านบนเพื่อดูสรุปยอดรวมทั้งงวด</td></tr>';
+      if (winnersSec) winnersSec.classList.add("hidden");
+      if (winnersTbody) winnersTbody.innerHTML = "";
       return;
     }
 
     const d = summary.draw;
     titleEl.textContent = d.label ? `${d.draw_date} (${d.label})` : d.draw_date;
     countsEl.textContent = `ทั้งหมด ${summary.sheet_count} แผ่น • คำนวณแล้ว ${summary.calculated_sheet_count} แผ่น`;
+
+    if (exportBtn) {
+      exportBtn.href = `/api/draws/${d.id}/export/xlsx`;
+      exportBtn.classList.remove("disabled-link");
+      exportBtn.setAttribute("aria-disabled", "false");
+    }
+    if (copyBtn) copyBtn.disabled = false;
 
     $("dsum-gross").textContent = fmtNumberStr(summary.total_gross);
     $("dsum-discount").textContent = fmtNumberStr(summary.total_discount);
@@ -2504,33 +2593,107 @@
     $("dsum-profit").textContent = `${agentCents > 0n ? "+" : ""}${fmtNumberStr(summary.agent_net_result)}`;
     $("dsum-profit-sub").textContent = `ฝั่งลูกค้ารวม: ${custCents > 0n ? "+" : ""}${fmtNumberStr(summary.customer_net_result)} • ถูกรางวัล ${summary.winning_records} ขา`;
 
+    // 1. Per-customer table
+    const customers = summary.by_customer || [];
+    if (custTbody) {
+      if (!customers.length) {
+        custTbody.innerHTML = '<tr><td colspan="9" class="empty-cell">ยังไม่มีลูกค้าในงวดนี้</td></tr>';
+      } else {
+        custTbody.innerHTML = customers
+          .map((c) => {
+            const hasCalc = c.calculated_sheet_count > 0;
+            const hasWin = Number(c.winning_records || 0) > 0;
+            const cCustCents = toCents(c.customer_net_result);
+            const cAgentCents = toCents(c.agent_net_result);
+            const custNetCls = !hasCalc ? "muted-text" : cCustCents > 0n ? "text-ok" : "text-err";
+            const agentNetCls = !hasCalc ? "muted-text" : cAgentCents >= 0n ? "text-ok" : "text-err";
+            const custNetTxt = !hasCalc ? "-" : `${cCustCents > 0n ? "+" : ""}${fmtNumberStr(c.customer_net_result)}`;
+            const agentNetTxt = !hasCalc ? "-" : `${cAgentCents > 0n ? "+" : ""}${fmtNumberStr(c.agent_net_result)}`;
+            return `
+              <tr class="${hasWin ? "row-winner" : ""}">
+                <td><strong>${esc(c.customer_name)}</strong>${hasWin ? ' <span class="win-chip">ถูกรางวัล</span>' : ""}</td>
+                <td class="num">${c.sheet_count}</td>
+                <td class="num">${hasCalc ? fmtNumberStr(c.total_gross) : "-"}</td>
+                <td class="num">${hasCalc ? fmtNumberStr(c.total_discount) : "-"}</td>
+                <td class="num">${hasCalc ? fmtNumberStr(c.total_net_cost) : "-"}</td>
+                <td class="num">${hasCalc ? esc(c.winning_records) : "-"}</td>
+                <td class="num"><strong>${hasCalc ? fmtNumberStr(c.total_payout) : "-"}</strong></td>
+                <td class="num ${custNetCls}">${custNetTxt}</td>
+                <td class="num ${agentNetCls}">${agentNetTxt}</td>
+              </tr>`;
+          })
+          .join("");
+      }
+    }
+
+    // 2. Per-sheet table with winning number chips and 1-click Open button
     const rows = summary.by_sheet || [];
     if (!rows.length) {
-      tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">ยังไม่มีแผ่นหวยในงวดนี้</td></tr>';
-      return;
+      tbody.innerHTML = '<tr><td colspan="10" class="empty-cell">ยังไม่มีแผ่นหวยในงวดนี้</td></tr>';
+    } else {
+      tbody.innerHTML = rows
+        .map((r) => {
+          const sAgentCents = toCents(r.agent_net_result);
+          const profitCls = !r.has_calculation ? "muted-text" : sAgentCents >= 0n ? "text-ok" : "text-err";
+          const profitTxt = !r.has_calculation
+            ? "-"
+            : `${sAgentCents > 0n ? "+" : ""}${fmtNumberStr(r.agent_net_result)}`;
+          const cust = r.customer_name ? esc(r.customer_name) : '<span class="muted-text">(ยังไม่ระบุ)</span>';
+          const winnersList = r.winners || [];
+          const hasWin = winnersList.length > 0;
+          const winnersHtml = !r.has_calculation
+            ? '<span class="muted-text">-</span>'
+            : hasWin
+              ? `<div class="win-chip-list">${winnersList
+                  .map(
+                    (w) =>
+                      `<span class="win-chip" title="${esc(w.formula_text || "")}">${esc(w.category)} ${esc(w.number)} (${fmtNumberStr(w.payout_amount)})</span>`
+                  )
+                  .join("")}</div>`
+              : '<span class="muted-text">ไม่ถูก</span>';
+          return `
+            <tr class="${hasWin ? "row-winner" : ""}">
+              <td><span class="sheet-id-tag">#${r.sheet_id}</span></td>
+              <td><strong>${cust}</strong> <span class="muted-text" style="font-size:11px">${esc(r.original_filename)}</span></td>
+              <td><span class="status-badge status-${esc(r.status)}">${esc(r.status)}</span></td>
+              <td>${winnersHtml}</td>
+              <td class="num">${r.has_calculation ? fmtNumberStr(r.gross) : "-"}</td>
+              <td class="num">${r.has_calculation ? fmtNumberStr(r.discount) : "-"}</td>
+              <td class="num">${r.has_calculation ? fmtNumberStr(r.net_cost) : "-"}</td>
+              <td class="num"><strong>${r.has_calculation ? fmtNumberStr(r.payout) : "-"}</strong></td>
+              <td class="num ${profitCls}">${profitTxt}</td>
+              <td class="actions-col">
+                <button type="button" class="btn btn-primary btn-xs" data-open-draw-sheet="${r.sheet_id}">เปิดใบนี้</button>
+              </td>
+            </tr>`;
+        })
+        .join("");
     }
-    tbody.innerHTML = rows
-      .map((r) => {
-        const sAgentCents = toCents(r.agent_net_result);
-        const profitCls = !r.has_calculation ? "muted-text" : sAgentCents >= 0n ? "text-ok" : "text-err";
-        const profitTxt = !r.has_calculation
-          ? "-"
-          : `${sAgentCents > 0n ? "+" : ""}${fmtNumberStr(r.agent_net_result)}`;
-        const cust = r.customer_name ? esc(r.customer_name) : '<span class="muted-text">(ยังไม่ระบุ)</span>';
-        return `
-          <tr>
-            <td><span class="sheet-id-tag">#${r.sheet_id}</span></td>
-            <td><strong>${cust}</strong> <span class="muted-text" style="font-size:11px">${esc(r.original_filename)}</span></td>
-            <td><span class="status-badge status-${esc(r.status)}">${esc(r.status)}</span></td>
-            <td class="num">${r.has_calculation ? esc(r.winning_records) : "-"}</td>
-            <td class="num">${r.has_calculation ? fmtNumberStr(r.gross) : "-"}</td>
-            <td class="num">${r.has_calculation ? fmtNumberStr(r.discount) : "-"}</td>
-            <td class="num">${r.has_calculation ? fmtNumberStr(r.net_cost) : "-"}</td>
-            <td class="num"><strong>${r.has_calculation ? fmtNumberStr(r.payout) : "-"}</strong></td>
-            <td class="num ${profitCls}">${profitTxt}</td>
-          </tr>`;
-      })
-      .join("");
+
+    // 3. Flat all-winners breakdown table
+    const allWinners = summary.all_winners || [];
+    if (winnersSec && winnersTbody) {
+      if (allWinners.length > 0) {
+        winnersSec.classList.remove("hidden");
+        winnersTbody.innerHTML = allWinners
+          .map(
+            (w) => `
+            <tr class="row-winner">
+              <td><span class="sheet-id-tag">#${w.sheet_id}</span></td>
+              <td><strong>${esc(w.customer_name)}</strong></td>
+              <td>${esc(w.category)}</td>
+              <td class="mono-input"><strong>${esc(w.number)}</strong></td>
+              <td class="num">${fmtNumberStr(w.base_amount)}</td>
+              <td class="muted-text">${esc(w.formula_text || "-")}</td>
+              <td class="num text-ok"><strong>${fmtNumberStr(w.payout_amount)}</strong></td>
+            </tr>`
+          )
+          .join("");
+      } else {
+        winnersSec.classList.add("hidden");
+        winnersTbody.innerHTML = "";
+      }
+    }
   }
 
   function renderRestrictedTable(rows) {
@@ -2679,6 +2842,29 @@
 
     $("btn-refresh-draw-summary").addEventListener("click", () => {
       if (state.selectedDrawId) loadSelectedDrawDetail(state.selectedDrawId);
+    });
+
+    const copyLineBtn = $("btn-copy-draw-line");
+    if (copyLineBtn) {
+      copyLineBtn.addEventListener("click", async () => {
+        const text = formatDrawSummaryForLine(state.selectedDrawSummary);
+        if (!text) {
+          showToast("กรุณาเลือกงวดก่อนคัดลอกสรุป", "warn");
+          return;
+        }
+        try {
+          await copyTextToClipboard(text);
+          showToast("คัดลอกสรุปยอดส่ง LINE เรียบร้อยแล้ว", "ok");
+        } catch (err) {
+          showToast(`คัดลอกไม่สำเร็จ: ${err.message}`, "err");
+        }
+      });
+    }
+
+    $("draw-summary-tbody").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-open-draw-sheet]");
+      if (!btn) return;
+      openSheet(Number(btn.dataset.openDrawSheet), "verify");
     });
 
     $("restricted-form").addEventListener("submit", async (e) => {

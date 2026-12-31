@@ -1206,7 +1206,9 @@ class Database:
     def get_draw_summary(self, draw_id: int) -> dict[str, Any] | None:
         """Aggregate latest immutable calculation totals across all non-deleted sheets in a draw.
 
-        Uses exact ``Decimal`` arithmetic throughout (zero floating-point math).
+        Includes per-sheet winning records, per-customer settlement rollup (``by_customer``),
+        and a flat ``all_winners`` list. Uses exact ``Decimal`` arithmetic throughout
+        (zero floating-point math).
         """
         draw = self.get_draw(draw_id)
         if draw is None:
@@ -1230,9 +1232,13 @@ class Database:
             total_winning_records = 0
             calculated_sheet_count = 0
             by_sheet: list[dict[str, Any]] = []
+            all_winners: list[dict[str, Any]] = []
+            customer_buckets: dict[str, dict[str, Any]] = {}
 
             for sr in sheet_rows:
                 sid = int(sr["id"])
+                raw_cust = str(sr["customer_name"] or "").strip()
+                norm_cust = raw_cust if raw_cust else "ไม่ระบุชื่อ"
                 latest_batch_row = conn.execute(
                     "SELECT batch_id FROM calculation_records WHERE sheet_id = ? ORDER BY id DESC LIMIT 1",
                     (sid,),
@@ -1242,7 +1248,7 @@ class Database:
                 s_discount = Decimal("0")
                 s_net = Decimal("0")
                 s_payout = Decimal("0")
-                s_winners = 0
+                s_winners: list[dict[str, Any]] = []
                 batch_id: str | None = None
                 has_calc = False
 
@@ -1252,9 +1258,11 @@ class Database:
                     batch_id = str(latest_batch_row["batch_id"])
                     calc_rows = conn.execute(
                         """
-                        SELECT base_amount, discount_amount, net_cost, payout_amount, is_winner
+                        SELECT category, number, calculation_type, base_amount,
+                               discount_amount, net_cost, formula_text, payout_amount, is_winner
                         FROM calculation_records
                         WHERE sheet_id = ? AND batch_id = ?
+                        ORDER BY id ASC
                         """,
                         (sid, batch_id),
                     ).fetchall()
@@ -1264,34 +1272,102 @@ class Database:
                         s_net += to_decimal(cr["net_cost"])
                         s_payout += to_decimal(cr["payout_amount"])
                         if cr["is_winner"]:
-                            s_winners += 1
+                            win_item = {
+                                "category": cr["category"],
+                                "number": cr["number"],
+                                "calculation_type": cr["calculation_type"],
+                                "base_amount": str(normalize_decimal(to_decimal(cr["base_amount"]))),
+                                "formula_text": cr["formula_text"],
+                                "payout_amount": str(normalize_decimal(to_decimal(cr["payout_amount"]))),
+                            }
+                            s_winners.append(win_item)
+                            all_winners.append(
+                                {
+                                    "sheet_id": sid,
+                                    "customer_name": norm_cust,
+                                    **win_item,
+                                }
+                            )
 
                     total_gross += s_gross
                     total_discount += s_discount
                     total_net_cost += s_net
                     total_payout += s_payout
-                    total_winning_records += s_winners
+                    total_winning_records += len(s_winners)
 
                 s_agent = s_net - s_payout
                 s_customer = s_payout - s_net
-                by_sheet.append(
-                    {
-                        "sheet_id": sid,
-                        "customer_name": sr["customer_name"],
-                        "original_filename": sr["original_filename"],
-                        "status": sr["status"],
-                        "grand_total": sr["grand_total"],
-                        "has_calculation": has_calc,
-                        "batch_id": batch_id,
-                        "winning_records": s_winners,
-                        "gross": str(normalize_decimal(s_gross)),
-                        "discount": str(normalize_decimal(s_discount)),
-                        "net_cost": str(normalize_decimal(s_net)),
-                        "payout": str(normalize_decimal(s_payout)),
-                        "agent_net_result": str(normalize_decimal(s_agent)),
-                        "customer_net_result": str(normalize_decimal(s_customer)),
+                sheet_item = {
+                    "sheet_id": sid,
+                    "customer_name": sr["customer_name"],
+                    "original_filename": sr["original_filename"],
+                    "status": sr["status"],
+                    "grand_total": sr["grand_total"],
+                    "has_calculation": has_calc,
+                    "batch_id": batch_id,
+                    "winning_records": len(s_winners),
+                    "winners": s_winners,
+                    "gross": str(normalize_decimal(s_gross)),
+                    "discount": str(normalize_decimal(s_discount)),
+                    "net_cost": str(normalize_decimal(s_net)),
+                    "payout": str(normalize_decimal(s_payout)),
+                    "agent_net_result": str(normalize_decimal(s_agent)),
+                    "customer_net_result": str(normalize_decimal(s_customer)),
+                }
+                by_sheet.append(sheet_item)
+
+                bucket = customer_buckets.get(norm_cust)
+                if bucket is None:
+                    bucket = {
+                        "customer_name": norm_cust,
+                        "sheet_count": 0,
+                        "calculated_sheet_count": 0,
+                        "winning_records": 0,
+                        "_gross": Decimal("0"),
+                        "_discount": Decimal("0"),
+                        "_net_cost": Decimal("0"),
+                        "_payout": Decimal("0"),
+                        "sheets": [],
                     }
-                )
+                    customer_buckets[norm_cust] = bucket
+
+                bucket["sheet_count"] += 1
+                if has_calc:
+                    bucket["calculated_sheet_count"] += 1
+                bucket["winning_records"] += len(s_winners)
+                bucket["_gross"] += s_gross
+                bucket["_discount"] += s_discount
+                bucket["_net_cost"] += s_net
+                bucket["_payout"] += s_payout
+                bucket["sheets"].append(sheet_item)
+
+        by_customer: list[dict[str, Any]] = []
+        for bucket in customer_buckets.values():
+            c_gross: Decimal = bucket["_gross"]
+            c_discount: Decimal = bucket["_discount"]
+            c_net: Decimal = bucket["_net_cost"]
+            c_payout: Decimal = bucket["_payout"]
+            c_cust_net = c_payout - c_net
+            c_agent_net = c_net - c_payout
+            by_customer.append(
+                {
+                    "customer_name": bucket["customer_name"],
+                    "sheet_count": bucket["sheet_count"],
+                    "calculated_sheet_count": bucket["calculated_sheet_count"],
+                    "winning_records": bucket["winning_records"],
+                    "total_gross": str(normalize_decimal(c_gross)),
+                    "total_discount": str(normalize_decimal(c_discount)),
+                    "total_net_cost": str(normalize_decimal(c_net)),
+                    "total_payout": str(normalize_decimal(c_payout)),
+                    "customer_net_result": str(normalize_decimal(c_cust_net)),
+                    "agent_net_result": str(normalize_decimal(c_agent_net)),
+                    "sheets": bucket["sheets"],
+                }
+            )
+
+        by_customer.sort(
+            key=lambda c: (-to_decimal(c["total_payout"]), -to_decimal(c["total_gross"]), c["customer_name"])
+        )
 
         agent_net = total_net_cost - total_payout
         customer_net = total_payout - total_net_cost
@@ -1307,4 +1383,6 @@ class Database:
             "agent_net_result": str(normalize_decimal(agent_net)),
             "customer_net_result": str(normalize_decimal(customer_net)),
             "by_sheet": by_sheet,
+            "by_customer": by_customer,
+            "all_winners": all_winners,
         }

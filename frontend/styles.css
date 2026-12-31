@@ -1961,6 +1961,56 @@ tr.audit-winner-row.winner-pulse {
   margin-bottom: 12px;
 }
 
+.draw-summary-actions {
+  flex-wrap: wrap;
+}
+
+.draw-summary-subhead {
+  margin-top: 16px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.draw-summary-winners-section {
+  margin-top: 8px;
+}
+
+a.disabled-link {
+  opacity: 0.5;
+  pointer-events: none;
+  cursor: not-allowed;
+}
+
+tr.row-winner {
+  background: linear-gradient(90deg, #fef9c3 0%, #f0fdf4 100%);
+}
+
+tr.row-winner:hover {
+  background: linear-gradient(90deg, #fef08a 0%, #dcfce7 100%);
+}
+
+tr.row-winner td:first-child {
+  box-shadow: inset 3px 0 0 #eab308;
+}
+
+.win-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.win-chip {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #fef08a;
+  border: 1px solid #eab308;
+  color: #713f12;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
 .text-ok { color: var(--ok); font-weight: 700; }
 .text-err { color: var(--err); font-weight: 700; }
 

@@ -7,7 +7,7 @@ work reliably with OpenCV.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import cv2
 import numpy as np
@@ -465,3 +465,98 @@ def save_zone_strip(
     cv2.line(strip, (split_x, 0), (split_x, strip.shape[0] - 1), (150, 150, 150), 1)
 
     return write_image(output_path, strip, quality=92)
+
+
+def _enhance_cell_for_strip(bgr: np.ndarray) -> np.ndarray:
+    """Apply gentle LAB CLAHE contrast boost while keeping pen ink colors distinct."""
+    if bgr.ndim == 2:
+        bgr = cv2.cvtColor(bgr, cv2.COLOR_GRAY2BGR)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8))
+    return cv2.cvtColor(cv2.merge((clahe.apply(l_ch), a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+
+def _fit_cell_to_box(bgr: np.ndarray, box_w: int, box_h: int) -> np.ndarray:
+    """Resize a cell crop to fit cleanly inside ``(box_w, box_h)`` centered on white."""
+    canvas = np.full((box_h, box_w, 3), 255, dtype=np.uint8)
+    h, w = bgr.shape[:2]
+    if h == 0 or w == 0:
+        return canvas
+    scale = min(float(box_w) / float(w), float(box_h) / float(h))
+    new_w = max(1, min(box_w, int(round(w * scale))))
+    new_h = max(1, min(box_h, int(round(h * scale))))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+    resized = cv2.resize(bgr, (new_w, new_h), interpolation=interp)
+    y0 = (box_h - new_h) // 2
+    x0 = (box_w - new_w) // 2
+    canvas[y0 : y0 + new_h, x0 : x0 + new_w] = resized
+    return canvas
+
+
+def save_uncertain_mini_strip(
+    row_crop_pairs: Sequence[tuple[str | Path, str | Path]],
+    output_path: str | Path,
+    *,
+    max_width: int = 280,
+    row_height: int = 44,
+) -> Path:
+    """Stitch a small batch of ``(number_crop_path, price_crop_path)`` pairs into a compact mini-strip.
+
+    Layout per row (height ``row_height``):
+      ``[24px index gutter: 0, 1, ...] | [number half] | 1px divider | [price half]``
+    separated by 1px horizontal lines, total width ``<= max_width``.
+    """
+    if not row_crop_pairs:
+        raise ValueError("row_crop_pairs must contain at least one row pair.")
+
+    gutter_w = 24
+    target_w = max(gutter_w + 40, int(max_width))
+    rh = max(24, int(row_height))
+    content_w = target_w - gutter_w - 1  # reserve 1px vertical divider between number and price
+    num_w = max(1, content_w // 2)
+    price_w = max(1, content_w - num_w)
+
+    n_rows = len(row_crop_pairs)
+    total_h = n_rows * rh + max(0, n_rows - 1)  # 1px horizontal separators between rows
+    canvas = np.full((total_h, target_w, 3), 255, dtype=np.uint8)
+
+    divider_color = (140, 140, 140)
+    gutter_sep_color = (180, 180, 180)
+    text_color = (40, 40, 40)
+
+    for idx, (num_path, price_path) in enumerate(row_crop_pairs):
+        y0 = idx * (rh + 1)
+        y1 = y0 + rh
+
+        # Left crisp white index tag gutter (0, 1, 2, ...)
+        label = str(idx)
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 0.48
+        thickness = 1
+        (tw, th), _ = cv2.getTextSize(label, font, font_scale, thickness)
+        tx = max(2, (gutter_w - tw) // 2)
+        ty = y0 + (rh + th) // 2
+        cv2.putText(canvas, label, (tx, ty), font, font_scale, text_color, thickness, cv2.LINE_AA)
+
+        # Subtle vertical separator after index gutter
+        cv2.line(canvas, (gutter_w - 1, y0), (gutter_w - 1, y1 - 1), gutter_sep_color, 1)
+
+        # Number crop on left half
+        num_img = _enhance_cell_for_strip(read_image(num_path))
+        canvas[y0:y1, gutter_w : gutter_w + num_w] = _fit_cell_to_box(num_img, num_w, rh)
+
+        # Thin 1px gray vertical divider between number and price
+        div_x = gutter_w + num_w
+        cv2.line(canvas, (div_x, y0), (div_x, y1 - 1), divider_color, 1)
+
+        # Price crop on right half
+        price_img = _enhance_cell_for_strip(read_image(price_path))
+        canvas[y0:y1, div_x + 1 : div_x + 1 + price_w] = _fit_cell_to_box(price_img, price_w, rh)
+
+        # 1px horizontal separator between rows
+        if idx < n_rows - 1:
+            sep_y = y1
+            cv2.line(canvas, (0, sep_y), (target_w - 1, sep_y), divider_color, 1)
+
+    return write_image(output_path, canvas, quality=92)

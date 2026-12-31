@@ -290,6 +290,7 @@ class OCREngine(ABC):
         *,
         expected_rows: int | None = None,
         expected_digits: int | None = None,
+        num_predict: int | None = None,
     ) -> list[ZoneOCRRow]:
         """Optional override for VLM engines that read an entire zone strip at once."""
         raise NotImplementedError(f"{self.name} does not implement whole-strip recognition.")
@@ -430,7 +431,14 @@ class OllamaVLMEngine(OCREngine):
                 f"Start Ollama and run: ollama pull {self.model}",
             )
 
-    def _call_generate(self, prompt: str, images_b64: list[str]) -> str:
+    def _call_generate(
+        self,
+        prompt: str,
+        images_b64: list[str],
+        *,
+        num_predict: int | None = None,
+    ) -> str:
+        resolved_predict = int(num_predict) if num_predict is not None else 384
         payload = {
             "model": self.model,
             "prompt": prompt,
@@ -439,7 +447,7 @@ class OllamaVLMEngine(OCREngine):
             "keep_alive": "15m",
             "options": {
                 "temperature": 0,
-                "num_predict": 384,
+                "num_predict": resolved_predict,
                 "num_ctx": 1024,
             },
         }
@@ -548,6 +556,7 @@ class OllamaVLMEngine(OCREngine):
         *,
         expected_rows: int | None = None,
         expected_digits: int | None = None,
+        num_predict: int | None = None,
     ) -> list[ZoneOCRRow]:
         row_hint = (
             f"There are about {int(expected_rows)} written rows from top to bottom. "
@@ -575,7 +584,11 @@ class OllamaVLMEngine(OCREngine):
             "Output ONLY a compact JSON array in top-to-bottom order with no extra text: "
             '[{"r":0,"n":"318","p":"200"}]'
         )
-        raw = self._call_generate(prompt, [self._encode_image(strip_image_path)])
+        raw = self._call_generate(
+            prompt,
+            [self._encode_image(strip_image_path)],
+            num_predict=num_predict,
+        )
         data = self._extract_json(raw)
         if isinstance(data, dict):
             data = data.get("rows") or data.get("data") or []

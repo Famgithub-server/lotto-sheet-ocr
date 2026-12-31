@@ -259,9 +259,13 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css?v=11" in index_res.text
-        assert "/static/canvas_zones.js?v=11" in index_res.text
-        assert "/static/app.js?v=11" in index_res.text
+        assert "/static/styles.css?v=12" in index_res.text
+        assert "/static/canvas_zones.js?v=12" in index_res.text
+        assert "/static/app.js?v=12" in index_res.text
+        assert "btn-export-draw-xlsx" in index_res.text
+        assert "btn-copy-draw-line" in index_res.text
+        assert "draw-summary-customers-tbody" in index_res.text
+        assert "draw-summary-winners-tbody" in index_res.text
         assert "metric-review-count" in index_res.text
         assert "ควรเช็กซ้ำ" in index_res.text
         assert "calc-loading-card" in index_res.text
@@ -282,10 +286,12 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         app_js = client.get("/static/app.js").text
         assert "data-apply-hint-number" in app_js
         assert "RapidOCR (แนะนำ — เร็วสุด ~2–5 วิ/แผ่น)" in app_js
-        assert "Hybrid: RapidOCR + Ollama (ช้าบนการ์ดจอ 4GB)" in app_js
+        assert "Hybrid: RapidOCR + Ollama เฉพาะช่องไม่ชัวร์ (แนะนำ — แม่น+ไว)" in app_js
         assert "Ollama qwen2.5vl:3b (ช้าบนการ์ดจอ 4GB — แนะนำใช้เฉพาะอ่านซ้ำ 1 โซน)" in app_js
         assert "mock (โหมดทดสอบ)" in app_js
         assert 'engines.find((e) => e.name === "rapidocr" && e.available)' in app_js
+        assert "data-open-draw-sheet" in app_js
+        assert "formatDrawSummaryForLine" in app_js
         assert "entry-row-warn" in app_js
         assert "data-has-warn" in app_js
         assert "LOW_CONF_THRESHOLD = 0.88" in app_js
@@ -1522,7 +1528,7 @@ def test_hybrid_mode_uses_at_most_one_strip_per_zone_and_cancel_ocr(
         assert entries_a[0]["verified_number"] == "318" and entries_a[0]["verified_price"] == 200
         assert entries_a[1]["verified_number"] == "456" and entries_a[1]["verified_price"] == 100
 
-        # Case B: Only row 1 fails RapidOCR -> row 0 keeps RapidOCR value, row 1 uses VLM strip
+        # Case B: Only row 1 fails RapidOCR -> row 0 keeps RapidOCR value, mini-strip sends ONLY row 1
         with (
             patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
             patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
@@ -1544,8 +1550,7 @@ def test_hybrid_mode_uses_at_most_one_strip_per_zone_and_cancel_ocr(
                 OllamaVLMEngine,
                 "recognize_zone_strip",
                 return_value=[
-                    ZoneOCRRow(0, "888", "500", "888", "500", Decimal("0.9")),  # must NOT overwrite row 0
-                    ZoneOCRRow(1, "777", "200", "777", "200", Decimal("0.9")),
+                    ZoneOCRRow(0, "777", "200", "777", "200", Decimal("0.9")),
                 ],
             ) as mock_strip_b,
             patch.object(OllamaVLMEngine, "recognize_zone_pair") as mock_ollama_pair_b,
@@ -1553,6 +1558,8 @@ def test_hybrid_mode_uses_at_most_one_strip_per_zone_and_cancel_ocr(
             res_b = client.post(f"/api/sheets/{sid}/ocr", json={"engine": "hybrid", "skip_blank": True})
         assert res_b.status_code == 200
         assert mock_strip_b.call_count == 1
+        assert mock_strip_b.call_args.kwargs["expected_rows"] == 1
+        assert mock_strip_b.call_args.kwargs["num_predict"] == 96
         mock_ollama_pair_b.assert_not_called()
         entries_b = res_b.json()["entries"]
         assert entries_b[0]["verified_number"] == "111" and entries_b[0]["verified_price"] == 100
@@ -1921,3 +1928,269 @@ def test_rapidocr_thread_safe_load_and_parallel_row_order(
         captured = capsys.readouterr().out
         assert f"[OCR] Sheet #{sid} Zone 1 (4 rows) via rapidocr:" in captured
         assert "s" in captured
+
+
+def test_mini_strip_dimensions_and_hybrid_chunking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """save_uncertain_mini_strip stays <= 280px wide; hybrid chunks >6 uncertain rows and maps indices."""
+    from decimal import Decimal
+    from unittest.mock import patch
+
+    from backend.image_ops import read_image, save_uncertain_mini_strip
+    from backend.ocr_engine import OCRResult, OllamaVLMEngine, RapidOCREngine, ZoneOCRRow
+
+    # 1. Direct unit test of save_uncertain_mini_strip
+    pairs_paths: list[tuple[Path, Path]] = []
+    for i in range(3):
+        n_img = np.full((60, 180, 3), 255, dtype=np.uint8)
+        p_img = np.full((60, 160, 3), 255, dtype=np.uint8)
+        cv2.putText(n_img, f"{100 + i}", (18, 42), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (20, 20, 20), 3)
+        cv2.putText(p_img, "100", (18, 42), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (20, 20, 20), 3)
+        np_path = tmp_path / f"n_{i}.png"
+        pp_path = tmp_path / f"p_{i}.png"
+        cv2.imwrite(str(np_path), n_img)
+        cv2.imwrite(str(pp_path), p_img)
+        pairs_paths.append((np_path, pp_path))
+
+    mini_out = tmp_path / "mini_3.jpg"
+    save_uncertain_mini_strip(pairs_paths, mini_out, max_width=280, row_height=44)
+    assert mini_out.exists()
+    mini_img = read_image(mini_out)
+    mh, mw = mini_img.shape[:2]
+    assert mw <= 280
+    assert mh == 3 * 44 + 2  # 3 rows + two 1px horizontal separators
+
+    # 2. Hybrid chunking with 8 uncertain rows out of 10 rows (confident rows: 0 and 5)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    sample_file = _create_synthetic_sheet(tmp_path / "chunk_sheet.png", num_pairs=1, num_rows=10)
+
+    with TestClient(app) as client:
+        with sample_file.open("rb") as fh:
+            s = client.post(
+                "/api/sheets/upload",
+                files={"file": ("chunk_sheet.png", fh, "image/png")},
+                data={"customer_name": "ChunkTest"},
+            ).json()
+        sid = s["id"]
+        p0 = client.get(f"/api/sheets/{sid}/grid").json()["column_pairs"][0]
+        client.post(
+            f"/api/sheets/{sid}/zones",
+            json={
+                "zones": [
+                    {
+                        "label": "Col1",
+                        "category": "ท้ายที่ 1",
+                        "x": p0["x"],
+                        "y": p0["y"],
+                        "w": p0["w"],
+                        "h": p0["h"],
+                        "split_ratio": p0["split_ratio"],
+                    }
+                ]
+            },
+        )
+
+        confident_rows = {0: ("111", "10"), 5: ("555", "50")}
+
+        def fake_rapid_pair(num_path, _price_path, expected_digits=None):
+            del expected_digits
+            row_idx = int(Path(num_path).name.split("_r")[1].split("_")[0])
+            if row_idx in confident_rows:
+                n, p = confident_rows[row_idx]
+                return (
+                    OCRResult(n, n, Decimal("0.96")),
+                    OCRResult(p, p, Decimal("0.96")),
+                )
+            return (
+                OCRResult("9", "9", Decimal("0.40")),  # uncertain
+                OCRResult("10", "10", Decimal("0.90")),
+            )
+
+        observed_calls: list[dict[str, object]] = []
+
+        def fake_strip(strip_path, *, expected_rows=None, expected_digits=None, num_predict=None):
+            s_img = read_image(strip_path)
+            observed_calls.append(
+                {
+                    "width": s_img.shape[1],
+                    "expected_rows": expected_rows,
+                    "expected_digits": expected_digits,
+                    "num_predict": num_predict,
+                }
+            )
+            if len(observed_calls) == 1:
+                # Uncertain chunk 0 = original indices [1, 2, 3, 4, 6, 7]
+                # Return out-of-order row_index tags to verify row_index mapping
+                return [
+                    ZoneOCRRow(5, "707", "70", "707", "70", Decimal("0.90")),
+                    ZoneOCRRow(0, "201", "20", "201", "20", Decimal("0.90")),
+                    ZoneOCRRow(1, "202", "20", "202", "20", Decimal("0.90")),
+                    ZoneOCRRow(2, "203", "20", "203", "20", Decimal("0.90")),
+                    ZoneOCRRow(3, "204", "20", "204", "20", Decimal("0.90")),
+                    ZoneOCRRow(4, "606", "60", "606", "60", Decimal("0.90")),
+                ]
+            # Uncertain chunk 1 = original indices [8, 9]
+            return [
+                ZoneOCRRow(0, "808", "80", "808", "80", Decimal("0.90")),
+                ZoneOCRRow(1, "909", "90", "909", "90", Decimal("0.90")),
+            ]
+
+        with (
+            patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
+            patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
+            patch.object(RapidOCREngine, "recognize_zone_pair", side_effect=fake_rapid_pair),
+            patch.object(OllamaVLMEngine, "recognize_zone_strip", side_effect=fake_strip),
+        ):
+            res = client.post(f"/api/sheets/{sid}/ocr", json={"engine": "hybrid", "skip_blank": False})
+
+        assert res.status_code == 200
+        assert len(observed_calls) == 2
+        assert observed_calls[0]["width"] <= 280
+        assert observed_calls[0]["expected_rows"] == 6
+        assert observed_calls[0]["num_predict"] == 192
+        assert observed_calls[1]["width"] <= 280
+        assert observed_calls[1]["expected_rows"] == 2
+        assert observed_calls[1]["num_predict"] == 96
+
+        entries = res.json()["entries"]
+        assert [e["row_index"] for e in entries] == list(range(10))
+        assert [e["verified_number"] for e in entries] == [
+            "111", "201", "202", "203", "204", "555", "606", "707", "808", "909"
+        ]
+        assert [e["verified_price"] for e in entries] == [10, 20, 20, 20, 20, 50, 60, 70, 80, 90]
+
+
+def test_draw_summary_by_customer_winners_and_xlsx_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify per-customer rollup, per-sheet winners, all_winners, and 3-sheet draw XLSX export."""
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    sample_file = _create_synthetic_sheet(tmp_path / "settle_sheet.png", num_pairs=1, num_rows=2)
+
+    def _create_sheet_with_entry(
+        client: TestClient, draw_id: int, customer_name: str, number: str, price: int, filename: str
+    ) -> int:
+        with sample_file.open("rb") as fh:
+            sheet = client.post(
+                "/api/sheets/upload",
+                files={"file": (filename, fh, "image/png")},
+                data={"customer_name": customer_name, "draw_period_id": str(draw_id), "grand_total": str(price)},
+            ).json()
+        sid = sheet["id"]
+        zid = client.post(
+            f"/api/sheets/{sid}/zones",
+            json={
+                "zones": [
+                    {
+                        "label": "Z1",
+                        "category": "ท้ายที่ 1",
+                        "x": 0.1,
+                        "y": 0.1,
+                        "w": 0.5,
+                        "h": 0.5,
+                        "split_ratio": 0.5,
+                        "expected_subtotal": price,
+                    }
+                ]
+            },
+        ).json()["zones"][0]["id"]
+        client.put(
+            f"/api/sheets/{sid}/entries",
+            json={
+                "entries": [
+                    {
+                        "zone_id": zid,
+                        "row_index": 0,
+                        "category": "ท้ายที่ 1",
+                        "verified_number": number,
+                        "verified_price": price,
+                        "is_blank": False,
+                        "is_verified": True,
+                    }
+                ]
+            },
+        )
+        assert client.post(f"/api/sheets/{sid}/verify", json={}).status_code == 200
+        assert client.post(f"/api/sheets/{sid}/calculate", json={}).status_code == 200
+        return sid
+
+    with TestClient(app) as client:
+        draw = client.post("/api/draws", json={"draw_date": "2026-07-01", "label": "July 1"}).json()
+        draw_id = draw["id"]
+        assert client.put(
+            f"/api/draws/{draw_id}/winning",
+            json={"prize_1st_last3": "123", "prize_bottom_2": "88"},
+        ).status_code == 200
+
+        # Ann: 2 sheets (one winner 123@100 -> payout 50,000, one non-winner 999@50)
+        s_ann_win = _create_sheet_with_entry(client, draw_id, "Ann", "123", 100, "ann1.png")
+        _create_sheet_with_entry(client, draw_id, "Ann", "999", 50, "ann2.png")
+        # Blank customer name -> normalized to "ไม่ระบุชื่อ"
+        _create_sheet_with_entry(client, draw_id, "", "456", 200, "anon.png")
+
+        sum_res = client.get(f"/api/draws/{draw_id}/summary")
+        assert sum_res.status_code == 200
+        summary = sum_res.json()
+
+        assert summary["sheet_count"] == 3
+        assert summary["calculated_sheet_count"] == 3
+        assert summary["winning_records"] == 1
+        assert summary["total_gross"] == "350"
+        assert summary["total_payout"] == "50000"
+
+        # by_customer sorted by total_payout desc then total_gross desc
+        by_cust = summary["by_customer"]
+        assert len(by_cust) == 2
+        assert by_cust[0]["customer_name"] == "Ann"
+        assert by_cust[0]["sheet_count"] == 2
+        assert by_cust[0]["winning_records"] == 1
+        assert by_cust[0]["total_gross"] == "150"
+        assert by_cust[0]["total_payout"] == "50000"
+        assert by_cust[1]["customer_name"] == "ไม่ระบุชื่อ"
+        assert by_cust[1]["sheet_count"] == 1
+        assert by_cust[1]["winning_records"] == 0
+        assert by_cust[1]["total_gross"] == "200"
+        assert by_cust[1]["total_payout"] == "0"
+
+        # per-sheet winners enriched
+        ann_win_sheet = next(s for s in summary["by_sheet"] if s["sheet_id"] == s_ann_win)
+        assert ann_win_sheet["winning_records"] == 1
+        assert len(ann_win_sheet["winners"]) == 1
+        assert ann_win_sheet["winners"][0]["number"] == "123"
+        assert ann_win_sheet["winners"][0]["payout_amount"] == "50000"
+
+        # flat all_winners
+        assert len(summary["all_winners"]) == 1
+        assert summary["all_winners"][0]["sheet_id"] == s_ann_win
+        assert summary["all_winners"][0]["customer_name"] == "Ann"
+        assert summary["all_winners"][0]["number"] == "123"
+        assert summary["all_winners"][0]["payout_amount"] == "50000"
+
+        # Export 3-sheet Excel workbook
+        xlsx_res = client.get(f"/api/draws/{draw_id}/export/xlsx")
+        assert xlsx_res.status_code == 200
+        assert "spreadsheetml.sheet" in xlsx_res.headers.get("content-type", "")
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_res.content))
+        assert wb.sheetnames == ["สรุปตามลูกค้า", "สรุปแยกตามใบ", "รายการถูกรางวัล"]
+        assert wb["สรุปตามลูกค้า"].max_row == 3  # header + 2 customers
+        assert wb["สรุปแยกตามใบ"].max_row == 4  # header + 3 sheets
+        assert wb["รายการถูกรางวัล"].max_row == 2  # header + 1 winner
+        assert wb["สรุปตามลูกค้า"].cell(2, 1).value == "Ann"
+        assert wb["รายการถูกรางวัล"].cell(2, 4).value == "123"

@@ -38,7 +38,7 @@ from .calculator import (
     validate_sheet_checksums,
 )
 from .database import Database
-from .image_ops import detect_grid, save_zone_strip, slice_zone_rows
+from .image_ops import detect_grid, save_uncertain_mini_strip, save_zone_strip, slice_zone_rows
 from .inbox_watcher import InboxWatcher, import_image_file
 from .ocr_engine import (
     HybridLocalOCREngine,
@@ -48,6 +48,9 @@ from .ocr_engine import (
     get_ollama_runtime_status,
     list_ocr_engines,
 )
+
+
+HYBRID_MINI_STRIP_MAX_ROWS = 6
 
 
 class _OCRCancelledError(Exception):
@@ -410,48 +413,90 @@ def _execute_sheet_ocr(
                     cancel_check=cancel_check,
                 )
 
-                # Step 2: Identify uncertain row indices requiring VLM fallback
-                uncertain_indices: set[int] = {
+                # Step 2: Collect sorted uncertain row indices failing RapidOCR quality gates
+                uncertain_indices: list[int] = [
                     r_idx
                     for r_idx, (num_res, price_res) in enumerate(rapid_pairs)
                     if engine.needs_vlm_fallback(
                         num_res, price_res, expected_digits=expected_digits
                     )
-                }
+                ]
 
-                # Step 3: If ANY rows failed RapidOCR, make EXACTLY ONE whole-zone VLM strip call
-                strip_rows_hybrid: list[Any] = []
-                ollama_fallback_error: str | None = None
+                # Step 3: Chunk ONLY uncertain rows into tiny mini-strips (<= 6 rows each) for ultra-fast VLM fallback
+                resolved_pairs: list[tuple[OCRResult, OCRResult]] = list(rapid_pairs)
+                ollama_fallback_errors: list[str] = []
                 if uncertain_indices:
-                    if cancel_check is not None and cancel_check():
-                        raise _OCRCancelledError()
-                    strip_path = config.CROPS_DIR / f"sheet_{sheet_id}" / f"zone_{z['id']}_strip.jpg"
-                    save_zone_strip(img_path, z, strip_path)
-                    try:
-                        strip_rows_hybrid = engine.ollama.recognize_zone_strip(
-                            strip_path,
-                            expected_rows=len(sliced_rows),
-                            expected_digits=expected_digits,
+                    zone_crops_dir = config.CROPS_DIR / f"sheet_{sheet_id}"
+                    for chunk_idx, chunk_start in enumerate(
+                        range(0, len(uncertain_indices), HYBRID_MINI_STRIP_MAX_ROWS)
+                    ):
+                        if cancel_check is not None and cancel_check():
+                            raise _OCRCancelledError()
+                        chunk = uncertain_indices[
+                            chunk_start : chunk_start + HYBRID_MINI_STRIP_MAX_ROWS
+                        ]
+                        crop_pairs = [
+                            (
+                                sliced_rows[r_idx]["number_crop_path"],
+                                sliced_rows[r_idx]["price_crop_path"],
+                            )
+                            for r_idx in chunk
+                        ]
+                        mini_strip_path = (
+                            zone_crops_dir / f"zone_{z['id']}_mini_{chunk_idx}.jpg"
                         )
-                    except Exception as exc:
-                        ollama_fallback_error = str(exc)
-                        strip_rows_hybrid = []
+                        save_uncertain_mini_strip(
+                            crop_pairs,
+                            mini_strip_path,
+                            max_width=280,
+                            row_height=44,
+                        )
+                        mini_num_predict = min(220, max(96, len(chunk) * 32))
+                        try:
+                            chunk_rows = engine.ollama.recognize_zone_strip(
+                                mini_strip_path,
+                                expected_rows=len(chunk),
+                                expected_digits=expected_digits,
+                                num_predict=mini_num_predict,
+                            )
+                        except Exception as exc:
+                            ollama_fallback_errors.append(str(exc))
+                            continue
 
-                # Only replace uncertain rows with VLM strip output; keep confident RapidOCR rows
-                for r_idx, row in enumerate(sliced_rows):
-                    num_res, price_res = rapid_pairs[r_idx]
-                    if r_idx in uncertain_indices and r_idx < len(strip_rows_hybrid):
-                        sr = strip_rows_hybrid[r_idx]
-                        num_res = OCRResult(
-                            text=sr.number,
-                            raw_text=sr.raw_number,
-                            confidence=sr.confidence if sr.number else Decimal("0"),
-                        )
-                        price_res = OCRResult(
-                            text=sr.price,
-                            raw_text=sr.raw_price,
-                            confidence=sr.confidence if sr.price else Decimal("0"),
-                        )
+                        # Map chunk output index back to exact original row index (prefer sr.row_index if valid)
+                        assigned_local: set[int] = set()
+                        for pos, sr in enumerate(chunk_rows):
+                            local_idx: int | None = None
+                            if (
+                                isinstance(sr.row_index, int)
+                                and 0 <= sr.row_index < len(chunk)
+                                and sr.row_index not in assigned_local
+                            ):
+                                local_idx = sr.row_index
+                            elif 0 <= pos < len(chunk) and pos not in assigned_local:
+                                local_idx = pos
+                            if local_idx is None:
+                                continue
+                            assigned_local.add(local_idx)
+                            orig_r_idx = uncertain_indices[chunk_start + local_idx]
+                            resolved_pairs[orig_r_idx] = (
+                                OCRResult(
+                                    text=sr.number,
+                                    raw_text=sr.raw_number,
+                                    confidence=sr.confidence if sr.number else Decimal("0"),
+                                ),
+                                OCRResult(
+                                    text=sr.price,
+                                    raw_text=sr.raw_price,
+                                    confidence=sr.confidence if sr.price else Decimal("0"),
+                                ),
+                            )
+
+                ollama_fallback_error = (
+                    " | ".join(ollama_fallback_errors) if ollama_fallback_errors else None
+                )
+
+                for row, (num_res, price_res) in zip(sliced_rows, resolved_pairs):
                     entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
                     new_entries.append(entry_dict)
                     zone_raw_rows.append(raw_row)
@@ -692,6 +737,130 @@ def create_app(
         if summary is None:
             raise HTTPException(status_code=404, detail="Draw period not found.")
         return summary
+
+    @app.get("/api/draws/{draw_id}/export/xlsx")
+    def export_draw_xlsx(draw_id: int) -> StreamingResponse:
+        summary = db.get_draw_summary(draw_id)
+        if summary is None:
+            raise HTTPException(status_code=404, detail="Draw period not found.")
+
+        wb = openpyxl.Workbook()
+
+        # Sheet 1: สรุปตามลูกค้า
+        ws_cust = wb.active
+        ws_cust.title = "สรุปตามลูกค้า"
+        ws_cust.append(
+            [
+                "ลูกค้า",
+                "จำนวนใบ",
+                "ยอดซื้อรวม (Gross)",
+                "ส่วนลดรวม (Discount)",
+                "ยอดสุทธิที่ต้องเก็บ (Net Cost)",
+                "จำนวนขาที่ถูก",
+                "ยอดถูกรางวัลรวม (Payout)",
+                "สุทธิลูกค้า (Payout - Net)",
+                "สุทธิเจ้ามือ (Net - Payout)",
+            ]
+        )
+        for c in summary.get("by_customer", []):
+            ws_cust.append(
+                [
+                    c["customer_name"],
+                    c["sheet_count"],
+                    c["total_gross"],
+                    c["total_discount"],
+                    c["total_net_cost"],
+                    c["winning_records"],
+                    c["total_payout"],
+                    c["customer_net_result"],
+                    c["agent_net_result"],
+                ]
+            )
+
+        # Sheet 2: สรุปแยกตามใบ
+        ws_sheet = wb.create_sheet("สรุปแยกตามใบ")
+        ws_sheet.append(
+            [
+                "รหัสใบ (Sheet ID)",
+                "ลูกค้า",
+                "สถานะ",
+                "ยอดซื้อ (Gross)",
+                "ส่วนลด (Discount)",
+                "ยอดสุทธิ (Net Cost)",
+                "จำนวนขาที่ถูก",
+                "เลขที่ถูกรางวัล",
+                "ยอดถูกรางวัล (Payout)",
+                "สุทธิลูกค้า (Payout - Net)",
+            ]
+        )
+        for s in summary.get("by_sheet", []):
+            cust_label = str(s.get("customer_name") or "").strip() or "ไม่ระบุชื่อ"
+            winners_summary = ", ".join(
+                f"{w['category']} {w['number']} ({fmt_money(to_decimal(w['payout_amount']))})"
+                for w in s.get("winners", [])
+            )
+            ws_sheet.append(
+                [
+                    s["sheet_id"],
+                    cust_label,
+                    s["status"],
+                    s["gross"],
+                    s["discount"],
+                    s["net_cost"],
+                    s["winning_records"],
+                    winners_summary,
+                    s["payout"],
+                    s["customer_net_result"],
+                ]
+            )
+
+        # Sheet 3: รายการถูกรางวัล
+        ws_win = wb.create_sheet("รายการถูกรางวัล")
+        ws_win.append(
+            [
+                "รหัสใบ (Sheet ID)",
+                "ลูกค้า",
+                "ประเภท",
+                "เลขที่ออก/ถูก",
+                "ยอดแทง (Bet Amount)",
+                "สูตรคำนวณ",
+                "เงินรางวัล (Payout)",
+            ]
+        )
+        for w in summary.get("all_winners", []):
+            ws_win.append(
+                [
+                    w["sheet_id"],
+                    w["customer_name"],
+                    w["category"],
+                    w["number"],
+                    w["base_amount"],
+                    w["formula_text"],
+                    w["payout_amount"],
+                ]
+            )
+
+        # Keep reasonable column widths for Thai readability in Excel
+        for ws in (ws_cust, ws_sheet, ws_win):
+            for col_cells in ws.columns:
+                max_len = 0
+                col_letter = col_cells[0].column_letter
+                for cell in col_cells:
+                    val_len = len(str(cell.value)) if cell.value is not None else 0
+                    if val_len > max_len:
+                        max_len = val_len
+                ws.column_dimensions[col_letter].width = min(48, max(12, max_len + 4))
+
+        out = io.BytesIO()
+        wb.save(out)
+        out.seek(0)
+        draw_date = str(summary["draw"].get("draw_date") or draw_id).replace(" ", "_")
+        filename = f"draw_{draw_id}_{draw_date}_settlement.xlsx"
+        return StreamingResponse(
+            out,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     @app.put("/api/draws/{draw_id}/winning")
     def set_draw_winning(draw_id: int, payload: WinningUpdateRequest) -> dict[str, Any]:
