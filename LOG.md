@@ -452,3 +452,21 @@
      - Added `test_rapidocr_tight_ink_fallback_and_resilient_hybrid` verifying `OLLAMA_TIMEOUT_SECONDS >= 120`, `48px` tight-ink `use_det=False, use_cls=False, use_rec=True` fallback on clipped/empty/zero reads, and resilient `hybrid` fallback keeping RapidOCR values + recording `ollama_fallback_error`.
 - **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**28 passed, 0 failed**, `2.97s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.
+
+---
+
+## 2026-12-31 — Session 1 (Rec-Only-First RapidOCR 10x–15x Speedup & Distinct 2D/3D Hint Windows)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Changes:**
+  1. **Rec-Only-First `RapidOCR` Fast Path (`backend/ocr_engine.py`):**
+     - Updated `RapidOCREngine._ensure_loaded()` to instantiate `RapidOCR(use_cls=False)` (with safe `except (TypeError, ValueError)` fallback to `RapidOCR()`).
+     - Inverted `RapidOCREngine.recognize_digits(image_path, expected_digits=None)` to run tight-ink `48px` **rec-only** FIRST (`engine(tight_img, use_det=False, use_cls=False, use_rec=True)`), skipping DBNet detection (`det`) and angle classification (`cls`) on clean reads (~8–12ms/cell vs ~180ms/cell).
+     - Falls back to `det+rec` (`use_det=True, use_cls=False, use_rec=True`, with `TypeError` fallback to `engine(img)` for custom/mock callables without kwargs) ONLY if the fast `rec-only` path raises an exception, yields empty text, yields `"0"`/`"00"`, has confidence `< 0.70`, or fails `expected_digits` length check. Uses `_pick_better_ocr_result()` to select the stronger candidate.
+  2. **Distinct Permutation Neighbor Windows (`backend/calculator.py`):**
+     - Updated `analyze_zone_entry_hints()` to search **`(-1, 1)` (±1 row only)** for 2-digit numbers (`บน`/`ล่าง` reversals occur in adjacent pairs) and keep **`(-1, 1, -2, 2)` (±2 rows)** for 3-digit numbers (3–6 permutations in a block).
+  3. **Tests (`tests/test_calculator.py`, `tests/test_api_and_image.py`):**
+     - Added `test_hints_distinct_neighbor_windows_for_2_vs_3_digit` verifying distance-2 suppression for 2-digit numbers (`56`, `23`, `85`), distance-1 matching for 2-digit numbers (`56`, `85` -> `65`), and distance-2 matching for 3-digit numbers (`316`, `613`, `381` -> `361` and isolated `316`, `999`, `381` -> `361` from `316`). Note: used `85` instead of `68` because `CONFUSABLE_DIGIT_PAIRS` maps `8 <-> 6` (not `8 <-> 5`).
+     - Updated `test_rapidocr_tight_ink_fallback_and_resilient_hybrid` to verify the rec-only-first single-call fast path (`48px`, `use_det=False, use_cls=False, use_rec=True`), plus `det+rec` (`use_cls=False`) fallback on wrong digit length, exception, low confidence (`< 0.70`), empty read, `"0"` price (`M0o -> 100`), and no-kwargs callable compatibility.
+- **Verification:** `.venv/bin/pytest -v` passed (**29 passed, 0 failed**, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.

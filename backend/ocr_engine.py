@@ -232,7 +232,7 @@ def _pick_better_ocr_result(
     *,
     expected_digits: int | None = None,
 ) -> OCRResult:
-    """Choose the stronger OCR candidate between standard det+rec and tight-ink rec-only."""
+    """Choose the stronger OCR candidate between tight-ink rec-only primary and det+rec fallback."""
 
     def _score(res: OCRResult) -> tuple[int, int, int, int, Decimal]:
         non_empty = 1 if res.text else 0
@@ -318,7 +318,10 @@ class RapidOCREngine(OCREngine):
             )
             raise OCREngineUnavailableError(self._init_error) from None
         try:
-            self._engine = RapidOCR()
+            try:
+                self._engine = RapidOCR(use_cls=False)
+            except (TypeError, ValueError):
+                self._engine = RapidOCR()
         except Exception as exc:  # pragma: no cover - runtime hardware specific
             self._init_error = f"Failed to initialize RapidOCR ONNX runtime: {exc}"
             raise OCREngineUnavailableError(self._init_error) from exc
@@ -340,28 +343,37 @@ class RapidOCREngine(OCREngine):
         expected_digits: int | None = None,
     ) -> OCRResult:
         engine = self._ensure_loaded()
-        img = _prepare_cell_for_rapidocr(image_path)
-        result, _ = engine(img)
-        primary = _parse_rapidocr_result(result)
+        primary = OCRResult(text="", raw_text="", confidence=Decimal("0"))
+
+        # Fast primary path: tight-ink crop + rec-only (skips slow DBNet det & cls).
+        tight_img = _prepare_tight_ink_for_rec(image_path, target_height=48)
+        if tight_img is not None:
+            try:
+                rec_out, _ = engine(tight_img, use_det=False, use_cls=False, use_rec=True)
+                primary = _parse_rapidocr_result(rec_out)
+            except Exception:
+                primary = OCRResult(text="", raw_text="", confidence=Decimal("0"))
 
         needs_fallback = (
             not primary.text
             or primary.text in ("0", "00")
+            or primary.confidence < Decimal("0.70")
             or (expected_digits is not None and len(primary.text) != int(expected_digits))
         )
         if not needs_fallback:
             return primary
 
-        tight_img = _prepare_tight_ink_for_rec(image_path, target_height=48)
-        if tight_img is None:
-            return primary
-
+        # Fallback path: det+rec (never cls) for ambiguous/low-conf/wrong-length reads.
+        img = _prepare_cell_for_rapidocr(image_path)
         try:
-            rec_out, _ = engine(tight_img, use_det=False, use_cls=False, use_rec=True)
+            try:
+                det_out, _ = engine(img, use_det=True, use_cls=False, use_rec=True)
+            except TypeError:
+                det_out, _ = engine(img)
         except Exception:
             return primary
 
-        fallback = _parse_rapidocr_result(rec_out)
+        fallback = _parse_rapidocr_result(det_out)
         return _pick_better_ocr_result(primary, fallback, expected_digits=expected_digits)
 
     def recognize_zone_pair(

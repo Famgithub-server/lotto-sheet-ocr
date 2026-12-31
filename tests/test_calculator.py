@@ -350,3 +350,49 @@ def test_hints_consecutive_duplicates_and_confidence_gate() -> None:
     # Low-confidence row 111 and flagged row 112 DO get PERMUTATION_SUGGESTION
     assert any(h["type"] == "PERMUTATION_SUGGESTION" and h["suggested_number"] == "56" for h in hints[111])
     assert any(h["type"] == "PERMUTATION_SUGGESTION" and h["suggested_number"] == "56" for h in hints[112])
+
+
+def test_hints_distinct_neighbor_windows_for_2_vs_3_digit() -> None:
+    entries = [
+        # 2-digit zone with distance 2: Row 0 (56), Row 1 (23), Row 2 (85 low-conf) -> NO suggestion from Row 0
+        # Note: '85' is 1 confusable-digit edit (8->6) from '65', the reversal of '56'.
+        {"id": 201, "zone_id": 20, "row_index": 0, "verified_number": "56", "verified_price": 20, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 202, "zone_id": 20, "row_index": 1, "verified_number": "23", "verified_price": 20, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 203, "zone_id": 20, "row_index": 2, "verified_number": "85", "verified_price": 20, "ocr_confidence": "0.70", "is_blank": False, "is_verified": False},
+        # 2-digit zone with distance 1: Row 0 (56) and Row 1 (85 low-conf) -> DOES suggest 65
+        {"id": 204, "zone_id": 21, "row_index": 0, "verified_number": "56", "verified_price": 20, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 205, "zone_id": 21, "row_index": 1, "verified_number": "85", "verified_price": 20, "ocr_confidence": "0.70", "is_blank": False, "is_verified": False},
+        # 3-digit zone with distance 2: Row 0 (316), Row 1 (613), Row 2 (381 low-conf) -> DOES suggest 361
+        {"id": 206, "zone_id": 22, "row_index": 0, "verified_number": "316", "verified_price": 50, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 207, "zone_id": 22, "row_index": 1, "verified_number": "613", "verified_price": 50, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 208, "zone_id": 22, "row_index": 2, "verified_number": "381", "verified_price": 50, "ocr_confidence": "0.70", "is_blank": False, "is_verified": False},
+        # 3-digit zone isolating distance 2 only: Row 0 (316), Row 1 (999), Row 2 (381 low-conf) -> DOES suggest 361 from Row 0
+        {"id": 209, "zone_id": 23, "row_index": 0, "verified_number": "316", "verified_price": 50, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 210, "zone_id": 23, "row_index": 1, "verified_number": "999", "verified_price": 50, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 211, "zone_id": 23, "row_index": 2, "verified_number": "381", "verified_price": 50, "ocr_confidence": "0.70", "is_blank": False, "is_verified": False},
+    ]
+    hints = analyze_zone_entry_hints(entries)
+
+    # Distance 2 must NOT match for 2-digit numbers
+    assert not any(h["type"] == "PERMUTATION_SUGGESTION" for h in hints.get(203, []))
+
+    # Distance 1 MUST match for 2-digit numbers (85 -> 65 from 56)
+    assert any(
+        h["type"] == "PERMUTATION_SUGGESTION"
+        and h["suggested_number"] == "65"
+        and h["neighbor_number"] == "56"
+        for h in hints[205]
+    )
+
+    # Distance 2 MUST still match for 3-digit numbers (381 -> 361 from 316 or 613)
+    assert any(
+        h["type"] == "PERMUTATION_SUGGESTION"
+        and h["suggested_number"] == "361"
+        for h in hints[208]
+    )
+    assert any(
+        h["type"] == "PERMUTATION_SUGGESTION"
+        and h["suggested_number"] == "361"
+        and h["neighbor_number"] == "316"
+        for h in hints[211]
+    )

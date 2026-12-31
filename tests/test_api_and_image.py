@@ -1630,44 +1630,95 @@ def test_rapidocr_tight_ink_fallback_and_resilient_hybrid(
 
     seen_calls: list[tuple[tuple[int, ...], dict]] = []
 
-    def fake_rapid_call(img, **kwargs):
+    # 1a. Fast primary path: confident & valid rec-only read skips det entirely (1 call only!)
+    def fake_fast_rec_only(img, **kwargs):
         seen_calls.append((img.shape, kwargs))
-        if kwargs.get("use_det") is False:
-            return ([["427", 0.91]], 0.01)
-        # Simulate DBNet clipping 427 -> 24
-        return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "24", 0.88]], 0.01)
+        return ([["427", 0.91]], 0.01)
 
     eng = RapidOCREngine()
-    eng._engine = fake_rapid_call
-    res = eng.recognize_digits(cell_path, expected_digits=3)
-    assert res.text == "427"
-    assert len(seen_calls) == 2
-    assert seen_calls[1][0][0] == 48
-    assert seen_calls[1][1] == {"use_det": False, "use_cls": False, "use_rec": True}
+    eng._engine = fake_fast_rec_only
+    res_fast = eng.recognize_digits(cell_path, expected_digits=3)
+    assert res_fast.text == "427"
+    assert len(seen_calls) == 1
+    assert seen_calls[0][0][0] == 48
+    assert seen_calls[0][1] == {"use_det": False, "use_cls": False, "use_rec": True}
 
-    # Empty primary triggers fallback
+    # 1b. Wrong digit length from rec-only falls back to det+rec (never cls)
+    seen_calls.clear()
+
+    def fake_wrong_len_fallback(img, **kwargs):
+        seen_calls.append((img.shape, kwargs))
+        if kwargs.get("use_det") is False:
+            return ([["24", 0.88]], 0.01)
+        return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "427", 0.87]], 0.01)
+
+    eng._engine = fake_wrong_len_fallback
+    res_len = eng.recognize_digits(cell_path, expected_digits=3)
+    assert res_len.text == "427"
+    assert len(seen_calls) == 2
+    assert seen_calls[0][1] == {"use_det": False, "use_cls": False, "use_rec": True}
+    assert seen_calls[1][1] == {"use_det": True, "use_cls": False, "use_rec": True}
+
+    # 1c. Exception in rec-only falls back cleanly to det+rec
+    seen_calls.clear()
+
+    def fake_exc_fallback(img, **kwargs):
+        seen_calls.append((img.shape, kwargs))
+        if kwargs.get("use_det") is False:
+            raise RuntimeError("rec-only error")
+        return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "23", 0.85]], 0.01)
+
+    eng._engine = fake_exc_fallback
+    res_exc = eng.recognize_digits(cell_path, expected_digits=2)
+    assert res_exc.text == "23"
+    assert len(seen_calls) == 2
+    assert seen_calls[1][1] == {"use_det": True, "use_cls": False, "use_rec": True}
+
+    # 1d. Low confidence (< 0.70) from rec-only triggers det+rec fallback
+    seen_calls.clear()
+
+    def fake_low_conf_fallback(img, **kwargs):
+        seen_calls.append((img.shape, kwargs))
+        if kwargs.get("use_det") is False:
+            return ([["421", 0.60]], 0.01)
+        return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "427", 0.90]], 0.01)
+
+    eng._engine = fake_low_conf_fallback
+    res_low = eng.recognize_digits(cell_path, expected_digits=3)
+    assert res_low.text == "427"
+    assert len(seen_calls) == 2
+
+    # 1e. Empty rec-only triggers fallback
     seen_calls.clear()
 
     def fake_empty_call(img, **kwargs):
         seen_calls.append((img.shape, kwargs))
         if kwargs.get("use_det") is False:
-            return ([["23", 0.85]], 0.01)
-        return (None, 0.01)
+            return (None, 0.01)
+        return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "23", 0.85]], 0.01)
 
     eng._engine = fake_empty_call
     res_empty = eng.recognize_digits(cell_path, expected_digits=2)
     assert res_empty.text == "23"
     assert len(seen_calls) == 2
 
-    # Price "0" triggers fallback and prefers non-zero "100"
+    # 1f. Price "0" from rec-only triggers fallback and prefers non-zero "100"
     def fake_zero_price_call(_img, **kwargs):
         if kwargs.get("use_det") is False:
-            return ([["M0o", 0.86]], 0.01)
-        return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "0", 0.70]], 0.01)
+            return ([["0", 0.70]], 0.01)
+        return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "M0o", 0.86]], 0.01)
 
     eng._engine = fake_zero_price_call
     res_price = eng.recognize_digits(cell_path, expected_digits=None)
     assert res_price.text == "100"
+
+    # 1g. Fallback callable that does not accept kwargs falls back to engine(img)
+    def fake_no_kwargs(img):
+        return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "99", 0.89]], 0.01)
+
+    eng._engine = fake_no_kwargs
+    res_nokw = eng.recognize_digits(cell_path, expected_digits=2)
+    assert res_nokw.text == "99"
 
     # 2. Hybrid mode gracefully keeps RapidOCR results when Ollama times out / raises
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")

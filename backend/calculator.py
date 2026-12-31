@@ -854,7 +854,8 @@ def analyze_zone_entry_hints(
        non-blank rows (``row[i] == row[i-1]``).
     2. ``PERMUTATION_SUGGESTION``: for low-confidence (``< 0.85``), missing-confidence,
        or flagged entries only, replacing exactly 1 digit with a confusable partner
-       produces a permutation/reversal of a neighboring entry within ``±2`` rows.
+       produces a permutation/reversal of a neighboring entry within ``±1`` row for
+       2-digit numbers or ``±2`` rows for 3-digit numbers.
     3. ``UNUSUAL_PRICE``: positive price that is not a multiple of 5 (e.g. ``106``).
     """
     hints_by_entry_id: dict[int, list[dict[str, Any]]] = {}
@@ -915,7 +916,9 @@ def analyze_zone_entry_hints(
                     }
                 )
 
-            # 2. Permutation / reversal 1-confusable-digit suggestion within ±2 rows
+            # 2. Permutation / reversal 1-confusable-digit suggestion:
+            #    2-digit numbers occur in adjacent pairs (±1 row only);
+            #    3-digit numbers can have 3-6 permutations in a block (±2 rows).
             # Only emit for low-confidence (< 0.85), missing-confidence, or flagged entries
             if (
                 num_str
@@ -925,12 +928,12 @@ def analyze_zone_entry_hints(
             ):
                 sorted_cur = sorted(num_str)
                 # Order neighbors by closest distance first, earlier row on tie
+                offsets = (-1, 1) if len(num_str) == 2 else (-1, 1, -2, 2)
                 neighbor_indices = [
-                    j
-                    for j in range(max(0, idx - 2), min(len(ordered), idx + 3))
-                    if j != idx
+                    idx + delta
+                    for delta in offsets
+                    if 0 <= idx + delta < len(ordered)
                 ]
-                neighbor_indices.sort(key=lambda j: (abs(j - idx), j))
                 immediate_neighbor_nums = {
                     row_nums[j]
                     for j in neighbor_indices
