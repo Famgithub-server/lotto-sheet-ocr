@@ -128,7 +128,13 @@ class OCREngine(ABC):
             self.recognize_digits(price_crop_path),
         )
 
-    def recognize_zone_strip(self, strip_image_path: str | Path) -> list[ZoneOCRRow]:
+    def recognize_zone_strip(
+        self,
+        strip_image_path: str | Path,
+        *,
+        expected_rows: int | None = None,
+        expected_digits: int | None = None,
+    ) -> list[ZoneOCRRow]:
         """Optional override for VLM engines that read an entire zone strip at once."""
         raise NotImplementedError(f"{self.name} does not implement whole-strip recognition.")
 
@@ -242,7 +248,8 @@ class OllamaVLMEngine(OCREngine):
             "prompt": prompt,
             "images": images_b64,
             "stream": False,
-            "options": {"temperature": 0},
+            "keep_alive": "15m",
+            "options": {"temperature": 0, "num_predict": 512},
         }
         try:
             with httpx.Client(timeout=self.timeout) as client:
@@ -312,30 +319,121 @@ class OllamaVLMEngine(OCREngine):
                 self.recognize_digits(price_crop_path),
             )
 
-    def recognize_zone_strip(self, strip_image_path: str | Path) -> list[ZoneOCRRow]:
+    def recognize_zone_strip(
+        self,
+        strip_image_path: str | Path,
+        *,
+        expected_rows: int | None = None,
+        expected_digits: int | None = None,
+    ) -> list[ZoneOCRRow]:
+        row_hint = (
+            f"There are about {int(expected_rows)} written rows from top to bottom. "
+            if expected_rows and int(expected_rows) > 0
+            else "Skip blank rows. "
+        )
+        digit_hint = (
+            f"Each number in the left sub-column has {int(expected_digits)} digits. "
+            if expected_digits and int(expected_digits) > 0
+            else "Left sub-column is the lottery number. "
+        )
         prompt = (
-            "This image is a vertical column pair from a Thai lottery sheet: "
-            "left sub-column is the lottery NUMBER, right sub-column is the PRICE. "
-            "Skip blank rows. Return ONLY a JSON array of objects in top-to-bottom order: "
-            '[{"row": 0, "number": "123", "price": "100"}].'
+            "Read this Thai lottery column-pair strip image: left side is NUMBER, right side is bet PRICE. "
+            f"{digit_hint}{row_hint}"
+            "Output ONLY a compact JSON array in top-to-bottom order with no extra text: "
+            '[{"r":0,"n":"318","p":"200"}]'
         )
         raw = self._call_generate(prompt, [self._encode_image(strip_image_path)])
         data = self._extract_json(raw)
+        if isinstance(data, dict):
+            data = data.get("rows") or data.get("data") or []
         rows: list[ZoneOCRRow] = []
         for idx, item in enumerate(data if isinstance(data, list) else []):
-            raw_num = str(item.get("number", ""))
-            raw_price = str(item.get("price", ""))
+            if not isinstance(item, dict):
+                continue
+            raw_num = item.get("n") if "n" in item else item.get("number", "")
+            raw_price = item.get("p") if "p" in item else item.get("price", "")
+            raw_num_s = "" if raw_num is None else str(raw_num)
+            raw_price_s = "" if raw_price is None else str(raw_price)
+            raw_r = item.get("r") if "r" in item else item.get("row", idx)
+            try:
+                row_idx = int(raw_r)
+            except (TypeError, ValueError):
+                row_idx = idx
             rows.append(
                 ZoneOCRRow(
-                    row_index=int(item.get("row", idx)),
-                    number=clean_digits(raw_num),
-                    price=clean_digits(raw_price),
-                    raw_number=raw_num,
-                    raw_price=raw_price,
+                    row_index=row_idx,
+                    number=clean_digits(raw_num_s),
+                    price=clean_digits(raw_price_s),
+                    raw_number=raw_num_s,
+                    raw_price=raw_price_s,
                     confidence=Decimal("0.9000"),
                 )
             )
         return rows
+
+
+class HybridLocalOCREngine(OCREngine):
+    """Hybrid local engine: RapidOCR first (<2s/sheet), Ollama VLM fallback on weak rows."""
+
+    name = "hybrid"
+
+    def __init__(
+        self,
+        rapid: RapidOCREngine | None = None,
+        ollama: OllamaVLMEngine | None = None,
+        conf_threshold: Decimal = Decimal("0.75"),
+        **ollama_kwargs: Any,
+    ) -> None:
+        self.rapid = rapid if rapid is not None else RapidOCREngine()
+        self.ollama = ollama if ollama is not None else OllamaVLMEngine(**ollama_kwargs)
+        self.conf_threshold = conf_threshold
+
+    def is_available(self) -> tuple[bool, str]:
+        rapid_ok, rapid_msg = self.rapid.is_available()
+        ollama_ok, ollama_msg = self.ollama.is_available()
+        if rapid_ok and ollama_ok:
+            return (True, f"Hybrid ready (RapidOCR + Ollama '{self.ollama.model}').")
+        missing: list[str] = []
+        if not rapid_ok:
+            missing.append(f"RapidOCR: {rapid_msg}")
+        if not ollama_ok:
+            missing.append(f"Ollama: {ollama_msg}")
+        return (False, "Hybrid engine requires both RapidOCR and Ollama. Missing -> " + " | ".join(missing))
+
+    def needs_vlm_fallback(
+        self,
+        num_res: OCRResult,
+        price_res: OCRResult,
+        *,
+        expected_digits: int | None = None,
+    ) -> bool:
+        if not num_res.text or not num_res.text.isdigit():
+            return True
+        if expected_digits and len(num_res.text) != int(expected_digits):
+            return True
+        if not price_res.text or not price_res.text.isdigit() or int(price_res.text) <= 0:
+            return True
+        if num_res.confidence < self.conf_threshold or price_res.confidence < self.conf_threshold:
+            return True
+        return False
+
+    def recognize_digits(self, image_path: str | Path) -> OCRResult:
+        res = self.rapid.recognize_digits(image_path)
+        if not res.text or res.confidence < self.conf_threshold:
+            return self.ollama.recognize_digits(image_path)
+        return res
+
+    def recognize_zone_pair(
+        self,
+        number_crop_path: str | Path,
+        price_crop_path: str | Path,
+        *,
+        expected_digits: int | None = None,
+    ) -> tuple[OCRResult, OCRResult]:
+        num_res, price_res = self.rapid.recognize_zone_pair(number_crop_path, price_crop_path)
+        if self.needs_vlm_fallback(num_res, price_res, expected_digits=expected_digits):
+            return self.ollama.recognize_zone_pair(number_crop_path, price_crop_path)
+        return (num_res, price_res)
 
 
 class MockOCREngine(OCREngine):
@@ -372,14 +470,21 @@ def get_ocr_engine(name: str, **kwargs: Any) -> OCREngine:
         return RapidOCREngine()
     if key in ("ollama", "qwen", "qwen2.5vl", "ollama_vlm"):
         return OllamaVLMEngine(**kwargs)
+    if key in ("hybrid", "hybrid_local"):
+        return HybridLocalOCREngine(**kwargs)
     if key == "mock":
         return MockOCREngine(**kwargs)
-    raise ValueError(f"Unknown OCR engine: {name!r}. Supported: rapidocr, ollama, mock.")
+    raise ValueError(f"Unknown OCR engine: {name!r}. Supported: rapidocr, hybrid, ollama, mock.")
 
 
 def list_ocr_engines() -> list[dict[str, Any]]:
     """List all supported local OCR engines along with live availability status."""
-    engines: list[OCREngine] = [RapidOCREngine(), OllamaVLMEngine(), MockOCREngine()]
+    engines: list[OCREngine] = [
+        RapidOCREngine(),
+        HybridLocalOCREngine(),
+        OllamaVLMEngine(),
+        MockOCREngine(),
+    ]
     info: list[dict[str, Any]] = []
     for eng in engines:
         ok, msg = eng.is_available()

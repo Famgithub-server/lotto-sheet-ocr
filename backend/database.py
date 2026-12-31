@@ -18,7 +18,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
-from .calculator import DEFAULT_THAI_RULES, CalculationRecord
+from .calculator import DEFAULT_THAI_RULES, CalculationRecord, normalize_decimal, to_decimal
 from .config import DB_PATH
 
 
@@ -863,6 +863,39 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def get_zone(self, sheet_id: int, zone_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM sheet_zones WHERE sheet_id = ? AND id = ?",
+                (sheet_id, zone_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def update_zone(self, sheet_id: int, zone_id: int, **fields: Any) -> dict[str, Any] | None:
+        allowed = {"expected_subtotal", "category", "label", "row_count_hint"}
+        updates: dict[str, Any] = {}
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k == "expected_subtotal":
+                updates[k] = int(v) if v not in (None, "") else None
+            elif k == "row_count_hint":
+                updates[k] = int(v) if v not in (None, "") else None
+            elif k in ("category", "label"):
+                updates[k] = str(v).strip()
+        if not updates:
+            return self.get_zone(sheet_id, zone_id)
+        cols = ", ".join(f"{k} = ?" for k in updates)
+        params = list(updates.values()) + [zone_id, sheet_id]
+        with self.connect() as conn:
+            cur = conn.execute(
+                f"UPDATE sheet_zones SET {cols} WHERE id = ? AND sheet_id = ?",
+                params,
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_zone(sheet_id, zone_id)
+
     def replace_zones(self, sheet_id: int, zones: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         now = utc_now_iso()
         with self.connect() as conn:
@@ -926,38 +959,60 @@ class Database:
         now = utc_now_iso()
         with self.connect() as conn:
             conn.execute("DELETE FROM sheet_entries WHERE sheet_id = ?", (sheet_id,))
-            for e in entries:
-                conn.execute(
-                    """
-                    INSERT INTO sheet_entries (
-                        sheet_id, zone_id, row_index, category,
-                        raw_ocr_number, raw_ocr_price, ocr_confidence,
-                        verified_number, verified_price,
-                        number_crop_path, price_crop_path,
-                        is_blank, is_verified, flags_json, created_at, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        sheet_id,
-                        int(e["zone_id"]),
-                        int(e.get("row_index", 0)),
-                        str(e["category"]).strip(),
-                        e.get("raw_ocr_number"),
-                        e.get("raw_ocr_price"),
-                        str(e["ocr_confidence"]) if e.get("ocr_confidence") is not None else None,
-                        e.get("verified_number"),
-                        int(e["verified_price"]) if e.get("verified_price") not in (None, "") else None,
-                        e.get("number_crop_path"),
-                        e.get("price_crop_path"),
-                        1 if e.get("is_blank") else 0,
-                        1 if e.get("is_verified") else 0,
-                        json.dumps(e.get("flags") or [], ensure_ascii=False),
-                        now,
-                        now,
-                    ),
-                )
+            self._insert_entries_rows(conn, sheet_id, entries, now)
         return self.list_entries(sheet_id)
+
+    def replace_zone_entries(
+        self, sheet_id: int, zone_id: int, entries: Sequence[Mapping[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Replace entries belonging to a single zone while leaving all other zones intact."""
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM sheet_entries WHERE sheet_id = ? AND zone_id = ?",
+                (sheet_id, zone_id),
+            )
+            self._insert_entries_rows(conn, sheet_id, entries, now)
+        return self.list_entries(sheet_id)
+
+    @staticmethod
+    def _insert_entries_rows(
+        conn: sqlite3.Connection,
+        sheet_id: int,
+        entries: Sequence[Mapping[str, Any]],
+        now: str,
+    ) -> None:
+        for e in entries:
+            conn.execute(
+                """
+                INSERT INTO sheet_entries (
+                    sheet_id, zone_id, row_index, category,
+                    raw_ocr_number, raw_ocr_price, ocr_confidence,
+                    verified_number, verified_price,
+                    number_crop_path, price_crop_path,
+                    is_blank, is_verified, flags_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sheet_id,
+                    int(e["zone_id"]),
+                    int(e.get("row_index", 0)),
+                    str(e["category"]).strip(),
+                    e.get("raw_ocr_number"),
+                    e.get("raw_ocr_price"),
+                    str(e["ocr_confidence"]) if e.get("ocr_confidence") is not None else None,
+                    e.get("verified_number"),
+                    int(e["verified_price"]) if e.get("verified_price") not in (None, "") else None,
+                    e.get("number_crop_path"),
+                    e.get("price_crop_path"),
+                    1 if e.get("is_blank") else 0,
+                    1 if e.get("is_verified") else 0,
+                    json.dumps(e.get("flags") or [], ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
 
     def update_entries_batch(
         self, sheet_id: int, updates: Sequence[Mapping[str, Any]]
@@ -1147,3 +1202,109 @@ class Database:
                 d["rule_set_snapshot"] = json.loads(d.pop("rule_set_snapshot_json") or "{}")
                 out.append(d)
             return out
+
+    def get_draw_summary(self, draw_id: int) -> dict[str, Any] | None:
+        """Aggregate latest immutable calculation totals across all non-deleted sheets in a draw.
+
+        Uses exact ``Decimal`` arithmetic throughout (zero floating-point math).
+        """
+        draw = self.get_draw(draw_id)
+        if draw is None:
+            return None
+
+        with self.connect() as conn:
+            sheet_rows = conn.execute(
+                """
+                SELECT id, customer_name, original_filename, status, grand_total, updated_at
+                FROM sheets
+                WHERE draw_period_id = ? AND deleted_at IS NULL
+                ORDER BY id ASC
+                """,
+                (draw_id,),
+            ).fetchall()
+
+            total_gross = Decimal("0")
+            total_discount = Decimal("0")
+            total_net_cost = Decimal("0")
+            total_payout = Decimal("0")
+            total_winning_records = 0
+            calculated_sheet_count = 0
+            by_sheet: list[dict[str, Any]] = []
+
+            for sr in sheet_rows:
+                sid = int(sr["id"])
+                latest_batch_row = conn.execute(
+                    "SELECT batch_id FROM calculation_records WHERE sheet_id = ? ORDER BY id DESC LIMIT 1",
+                    (sid,),
+                ).fetchone()
+
+                s_gross = Decimal("0")
+                s_discount = Decimal("0")
+                s_net = Decimal("0")
+                s_payout = Decimal("0")
+                s_winners = 0
+                batch_id: str | None = None
+                has_calc = False
+
+                if latest_batch_row is not None:
+                    has_calc = True
+                    calculated_sheet_count += 1
+                    batch_id = str(latest_batch_row["batch_id"])
+                    calc_rows = conn.execute(
+                        """
+                        SELECT base_amount, discount_amount, net_cost, payout_amount, is_winner
+                        FROM calculation_records
+                        WHERE sheet_id = ? AND batch_id = ?
+                        """,
+                        (sid, batch_id),
+                    ).fetchall()
+                    for cr in calc_rows:
+                        s_gross += to_decimal(cr["base_amount"])
+                        s_discount += to_decimal(cr["discount_amount"])
+                        s_net += to_decimal(cr["net_cost"])
+                        s_payout += to_decimal(cr["payout_amount"])
+                        if cr["is_winner"]:
+                            s_winners += 1
+
+                    total_gross += s_gross
+                    total_discount += s_discount
+                    total_net_cost += s_net
+                    total_payout += s_payout
+                    total_winning_records += s_winners
+
+                s_agent = s_net - s_payout
+                s_customer = s_payout - s_net
+                by_sheet.append(
+                    {
+                        "sheet_id": sid,
+                        "customer_name": sr["customer_name"],
+                        "original_filename": sr["original_filename"],
+                        "status": sr["status"],
+                        "grand_total": sr["grand_total"],
+                        "has_calculation": has_calc,
+                        "batch_id": batch_id,
+                        "winning_records": s_winners,
+                        "gross": str(normalize_decimal(s_gross)),
+                        "discount": str(normalize_decimal(s_discount)),
+                        "net_cost": str(normalize_decimal(s_net)),
+                        "payout": str(normalize_decimal(s_payout)),
+                        "agent_net_result": str(normalize_decimal(s_agent)),
+                        "customer_net_result": str(normalize_decimal(s_customer)),
+                    }
+                )
+
+        agent_net = total_net_cost - total_payout
+        customer_net = total_payout - total_net_cost
+        return {
+            "draw": draw,
+            "sheet_count": len(sheet_rows),
+            "calculated_sheet_count": calculated_sheet_count,
+            "winning_records": total_winning_records,
+            "total_gross": str(normalize_decimal(total_gross)),
+            "total_discount": str(normalize_decimal(total_discount)),
+            "total_net_cost": str(normalize_decimal(total_net_cost)),
+            "total_payout": str(normalize_decimal(total_payout)),
+            "agent_net_result": str(normalize_decimal(agent_net)),
+            "customer_net_result": str(normalize_decimal(customer_net)),
+            "by_sheet": by_sheet,
+        }

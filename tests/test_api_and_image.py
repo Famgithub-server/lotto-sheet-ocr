@@ -259,10 +259,14 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css?v=4" in index_res.text
-        assert "/static/canvas_zones.js?v=4" in index_res.text
-        assert "/static/app.js?v=4" in index_res.text
+        assert "/static/styles.css?v=5" in index_res.text
+        assert "/static/canvas_zones.js?v=5" in index_res.text
+        assert "/static/app.js?v=5" in index_res.text
         assert "calc-loading-card" in index_res.text
+        assert "ocr-progress-card" in index_res.text
+        assert "metric-grand-target-input" in index_res.text
+        assert "draw-summary-card" in index_res.text
+        assert "crop-zoom-modal" in index_res.text
         assert "ระบบอ่านโพยหวย" in index_res.text
 
         for asset_path, expected_type in (
@@ -807,3 +811,376 @@ def test_init_db_migrates_legacy_sheets_missing_deleted_at(tmp_path: Path) -> No
     logs = db.list_audit_logs()
     assert len(logs) == 1
     assert logs[0]["action"] == "DELETE"
+
+
+def test_async_ocr_job_zone_patch_single_zone_reocr_and_draw_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test background OCR job polling, inline zone patch, single-zone re-OCR, and draw summary."""
+    import time
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    sample_file = _create_synthetic_sheet(tmp_path / "job_sheet.png", num_pairs=2, num_rows=4)
+
+    with TestClient(app) as client:
+        # System info now advertises hybrid engine too
+        info = client.get("/api/system/info").json()
+        assert {"rapidocr", "hybrid", "ollama", "mock"}.issubset(
+            {e["name"] for e in info["ocr_engines"]}
+        )
+
+        # Create draw with winning numbers 123 / 88
+        draw = client.post("/api/draws", json={"draw_date": "2026-07-01", "label": "July 1"}).json()
+        draw_id = draw["id"]
+        client.put(
+            f"/api/draws/{draw_id}/winning",
+            json={"prize_1st_last3": "123", "prize_bottom_2": "88"},
+        )
+
+        # Upload Sheet 1 with 2 zones
+        with sample_file.open("rb") as fh:
+            s1 = client.post(
+                "/api/sheets/upload",
+                files={"file": ("s1.png", fh, "image/png")},
+                data={"customer_name": "Somying", "draw_period_id": str(draw_id), "grand_total": "200"},
+            ).json()
+        s1_id = s1["id"]
+        pairs = client.get(f"/api/sheets/{s1_id}/grid").json()["column_pairs"]
+        p0, p1 = pairs[0], pairs[1]
+
+        z_res = client.post(
+            f"/api/sheets/{s1_id}/zones",
+            json={
+                "zones": [
+                    {
+                        "label": "Z1",
+                        "category": "ท้ายที่ 1",
+                        "x": p0["x"],
+                        "y": p0["y"],
+                        "w": p0["w"],
+                        "h": p0["h"],
+                        "split_ratio": p0["split_ratio"],
+                        "expected_subtotal": 999,  # intentionally wrong initially
+                        "mode": "GRID_SNAP",
+                    },
+                    {
+                        "label": "Z2",
+                        "category": "โต๊ดท้าย",
+                        "x": p1["x"],
+                        "y": p1["y"],
+                        "w": p1["w"],
+                        "h": p1["h"],
+                        "split_ratio": p1["split_ratio"],
+                        "expected_subtotal": 0,
+                        "mode": "GRID_SNAP",
+                    },
+                ]
+            },
+        )
+        assert z_res.status_code == 200
+        z1_id = z_res.json()["zones"][0]["id"]
+        z2_id = z_res.json()["zones"][1]["id"]
+
+        # 1. Start async OCR job & poll until done
+        idle_st = client.get(f"/api/sheets/{s1_id}/ocr/status").json()
+        assert idle_st["status"] == "idle"
+
+        start_res = client.post(
+            f"/api/sheets/{s1_id}/ocr/start",
+            json={"engine": "mock", "skip_blank": True},
+        )
+        assert start_res.status_code == 200
+        assert start_res.json()["status"] == "running"
+        assert start_res.json()["total_zones"] == 2
+
+        final_st = None
+        for _ in range(50):
+            st = client.get(f"/api/sheets/{s1_id}/ocr/status").json()
+            if st["status"] == "done":
+                final_st = st
+                break
+            time.sleep(0.05)
+
+        assert final_st is not None, "Background OCR job did not complete in time"
+        assert final_st["percent"] == 100
+        assert final_st["done_zones"] == 2
+        assert final_st["elapsed_seconds"] >= 0.0
+        assert final_st["result"]["entry_count"] == 2
+
+        # 2. Inline PATCH zone subtotal flips checksum from MISMATCH to MATCH
+        assert final_st["result"]["checksums"]["is_valid"] is False
+        patch_res = client.patch(
+            f"/api/sheets/{s1_id}/zones/{z1_id}",
+            json={"expected_subtotal": 200, "label": "Z1 Fixed"},
+        )
+        assert patch_res.status_code == 200
+        assert patch_res.json()["zone"]["expected_subtotal"] == 200
+        assert patch_res.json()["zone"]["label"] == "Z1 Fixed"
+        assert patch_res.json()["checksums"]["is_valid"] is True
+
+        # 3. Single-zone Re-OCR replaces only target zone entries and leaves other zones untouched
+        add_z2_entry = client.put(
+            f"/api/sheets/{s1_id}/entries",
+            json={
+                "entries": [
+                    {
+                        "zone_id": z2_id,
+                        "row_index": 0,
+                        "category": "โต๊ดท้าย",
+                        "verified_number": "321",
+                        "verified_price": 50,
+                        "is_blank": False,
+                        "is_verified": True,
+                    }
+                ]
+            },
+        )
+        assert add_z2_entry.status_code == 200
+        assert len(add_z2_entry.json()["entries"]) == 3
+
+        reocr_res = client.post(
+            f"/api/sheets/{s1_id}/zones/{z1_id}/ocr",
+            json={"engine": "mock", "skip_blank": True},
+        )
+        assert reocr_res.status_code == 200
+        assert reocr_res.json()["entry_count"] == 2
+        after_entries = reocr_res.json()["entries"]
+        assert len(after_entries) == 3
+        z2_kept = [e for e in after_entries if e["zone_id"] == z2_id]
+        assert len(z2_kept) == 1
+        assert z2_kept[0]["verified_number"] == "321"
+        assert z2_kept[0]["verified_price"] == 50
+
+        # Calculate Sheet 1: 2x ท้ายที่ 1 (123 @ 100 -> payout 50000 each = 100000) + 1x โต๊ดท้าย (321 @ 50 -> payout 5000)
+        calc1 = client.post(f"/api/sheets/{s1_id}/calculate", json={}).json()
+        assert calc1["summary"]["total_gross"] == "250"
+        assert calc1["summary"]["total_payout"] == "105000"
+
+        # Upload & calculate Sheet 2 in the same draw (1x ล่าง 88 @ 10 -> payout 700)
+        with sample_file.open("rb") as fh:
+            s2 = client.post(
+                "/api/sheets/upload",
+                files={"file": ("s2.png", fh, "image/png")},
+                data={"customer_name": "Boon", "draw_period_id": str(draw_id), "grand_total": "10"},
+            ).json()
+        s2_id = s2["id"]
+        s2_z = client.post(
+            f"/api/sheets/{s2_id}/zones",
+            json={
+                "zones": [
+                    {
+                        "label": "Bottom",
+                        "category": "ล่าง",
+                        "x": p0["x"],
+                        "y": p0["y"],
+                        "w": p0["w"],
+                        "h": p0["h"],
+                        "split_ratio": p0["split_ratio"],
+                        "expected_subtotal": 10,
+                    }
+                ]
+            },
+        ).json()["zones"][0]["id"]
+        client.put(
+            f"/api/sheets/{s2_id}/entries",
+            json={
+                "entries": [
+                    {
+                        "zone_id": s2_z,
+                        "row_index": 0,
+                        "category": "ล่าง",
+                        "verified_number": "88",
+                        "verified_price": 10,
+                        "is_blank": False,
+                        "is_verified": True,
+                    }
+                ]
+            },
+        )
+        client.post(f"/api/sheets/{s2_id}/calculate", json={})
+
+        # Upload Sheet 3 and soft-delete it -> must NOT appear in draw summary
+        with sample_file.open("rb") as fh:
+            s3 = client.post(
+                "/api/sheets/upload",
+                files={"file": ("s3.png", fh, "image/png")},
+                data={"customer_name": "DeletedUser", "draw_period_id": str(draw_id)},
+            ).json()
+        client.delete(f"/api/sheets/{s3['id']}")
+
+        # 4. Per-draw summary exact Decimal aggregation
+        summary_res = client.get(f"/api/draws/{draw_id}/summary")
+        assert summary_res.status_code == 200
+        dsum = summary_res.json()
+        assert dsum["sheet_count"] == 2
+        assert dsum["calculated_sheet_count"] == 2
+        assert dsum["total_gross"] == "260"
+        assert dsum["total_payout"] == "105700"
+        assert dsum["winning_records"] == 4
+        assert {r["customer_name"] for r in dsum["by_sheet"]} == {"Somying", "Boon"}
+
+
+def test_ollama_zone_strip_compact_json_and_hybrid_fallback(tmp_path: Path) -> None:
+    """Verify save_zone_strip, Ollama compact JSON parsing + keep_alive payload, and Hybrid fallback."""
+    from decimal import Decimal
+    from unittest.mock import MagicMock, patch
+
+    from backend.image_ops import read_image, save_zone_strip
+    from backend.ocr_engine import HybridLocalOCREngine, OCRResult, OllamaVLMEngine
+
+    # 1. save_zone_strip creates a resized strip image <= max_width
+    sheet_path = _create_synthetic_sheet(tmp_path / "strip_src.png", num_pairs=1, num_rows=4)
+    strip_out = tmp_path / "strip_out.jpg"
+    save_zone_strip(
+        sheet_path,
+        {"x": 0.08, "y": 0.13, "w": 0.84, "h": 0.78, "split_ratio": 0.52},
+        strip_out,
+        max_width=480,
+    )
+    assert strip_out.exists()
+    strip_img = read_image(strip_out)
+    assert strip_img.shape[1] == 480
+
+    # 2. OllamaVLMEngine.recognize_zone_strip accepts compact & full JSON keys
+    eng = OllamaVLMEngine(model="qwen2.5vl:3b")
+    with patch.object(
+        eng,
+        "_call_generate",
+        return_value='```json\n[{"r":0,"n":"318","p":"200"},{"row":1,"number":"045","price":"50"}]\n```',
+    ) as mock_gen:
+        rows = eng.recognize_zone_strip(strip_out, expected_rows=2, expected_digits=3)
+    assert len(rows) == 2
+    assert rows[0].row_index == 0 and rows[0].number == "318" and rows[0].price == "200"
+    assert rows[1].row_index == 1 and rows[1].number == "045" and rows[1].price == "50"
+    prompt_sent = mock_gen.call_args.args[0]
+    assert "3 digits" in prompt_sent and "2 written rows" in prompt_sent
+
+    # Verify _call_generate sets keep_alive=15m and num_predict=512
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {"response": "[]"}
+    mock_resp.raise_for_status.return_value = None
+    mock_client = MagicMock()
+    mock_client.__enter__.return_value = mock_client
+    mock_client.__exit__.return_value = False
+    mock_client.post.return_value = mock_resp
+    with patch("backend.ocr_engine.httpx.Client", return_value=mock_client):
+        eng._call_generate("hi", ["YWJj"])
+    sent_payload = mock_client.post.call_args.kwargs["json"]
+    assert sent_payload["keep_alive"] == "15m"
+    assert sent_payload["options"] == {"temperature": 0, "num_predict": 512}
+
+    # 3. HybridLocalOCREngine skips Ollama on confident valid rows, calls it on weak rows
+    fake_rapid = MagicMock()
+    fake_ollama = MagicMock()
+    hybrid = HybridLocalOCREngine(rapid=fake_rapid, ollama=fake_ollama)
+
+    fake_rapid.recognize_zone_pair.return_value = (
+        OCRResult(text="123", raw_text="123", confidence=Decimal("0.92")),
+        OCRResult(text="100", raw_text="100", confidence=Decimal("0.95")),
+    )
+    res_fast = hybrid.recognize_zone_pair("n.png", "p.png", expected_digits=3)
+    assert res_fast[0].text == "123" and res_fast[1].text == "100"
+    fake_ollama.recognize_zone_pair.assert_not_called()
+
+    # Low confidence triggers Ollama fallback
+    fake_rapid.recognize_zone_pair.return_value = (
+        OCRResult(text="123", raw_text="123", confidence=Decimal("0.60")),
+        OCRResult(text="100", raw_text="100", confidence=Decimal("0.95")),
+    )
+    fake_ollama.recognize_zone_pair.return_value = (
+        OCRResult(text="128", raw_text="128", confidence=Decimal("0.90")),
+        OCRResult(text="100", raw_text="100", confidence=Decimal("0.90")),
+    )
+    res_fallback = hybrid.recognize_zone_pair("n.png", "p.png", expected_digits=3)
+    assert res_fallback[0].text == "128"
+    fake_ollama.recognize_zone_pair.assert_called_once()
+
+    # Wrong digit length triggers Ollama fallback even if confidence is high
+    fake_ollama.reset_mock()
+    fake_rapid.recognize_zone_pair.return_value = (
+        OCRResult(text="12", raw_text="12", confidence=Decimal("0.99")),
+        OCRResult(text="100", raw_text="100", confidence=Decimal("0.99")),
+    )
+    hybrid.recognize_zone_pair("n.png", "p.png", expected_digits=3)
+    fake_ollama.recognize_zone_pair.assert_called_once()
+
+
+def test_execute_sheet_ocr_uses_single_strip_for_ollama(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ensure _execute_sheet_ocr calls recognize_zone_strip ONCE per zone for Ollama while keeping row crops."""
+    from unittest.mock import patch
+
+    from backend.ocr_engine import OllamaVLMEngine, ZoneOCRRow
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    sample_file = _create_synthetic_sheet(tmp_path / "ollama_strip.png", num_pairs=2, num_rows=4)
+
+    with TestClient(app) as client:
+        with sample_file.open("rb") as fh:
+            s = client.post(
+                "/api/sheets/upload",
+                files={"file": ("ollama_strip.png", fh, "image/png")},
+                data={"customer_name": "StripTest", "grand_total": "300"},
+            ).json()
+        sid = s["id"]
+        p0 = client.get(f"/api/sheets/{sid}/grid").json()["column_pairs"][0]
+        client.post(
+            f"/api/sheets/{sid}/zones",
+            json={
+                "zones": [
+                    {
+                        "label": "Col1",
+                        "category": "ท้ายที่ 1",
+                        "x": p0["x"],
+                        "y": p0["y"],
+                        "w": p0["w"],
+                        "h": p0["h"],
+                        "split_ratio": p0["split_ratio"],
+                        "expected_subtotal": 300,
+                    }
+                ]
+            },
+        )
+
+        from decimal import Decimal
+
+        with (
+            patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
+            patch.object(
+                OllamaVLMEngine,
+                "recognize_zone_strip",
+                return_value=[
+                    ZoneOCRRow(0, "318", "200", "318", "200", Decimal("0.9")),
+                    ZoneOCRRow(1, "456", "100", "456", "100", Decimal("0.9")),
+                ],
+            ) as mock_strip,
+        ):
+            res = client.post(f"/api/sheets/{sid}/ocr", json={"engine": "ollama", "skip_blank": True})
+
+        assert res.status_code == 200
+        assert mock_strip.call_count == 1
+        data = res.json()
+        assert data["entry_count"] == 2
+        assert data["checksums"]["is_valid"] is True
+        assert data["entries"][0]["verified_number"] == "318"
+        assert data["entries"][0]["verified_price"] == 200
+        assert data["entries"][0]["number_crop_url"] is not None
+        assert data["entries"][1]["verified_number"] == "456"
+        assert data["entries"][1]["verified_price"] == 100

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ระบบอ่านโพยหวย &amp; คำนวณยอด (Lotto Sheet OCR)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=4">
+  <link rel="stylesheet" href="/static/styles.css?v=5">
 </head>
 <body>
   <!-- Top Navigation Bar -->
@@ -280,6 +280,19 @@
               <button type="button" class="btn btn-primary btn-block" id="btn-save-and-ocr">
                 บันทึกกรอบ &amp; อ่านเลข (Run OCR)
               </button>
+              <div id="ocr-progress-card" class="ocr-progress-card hidden" role="status" aria-live="polite">
+                <div class="ocr-progress-top">
+                  <strong id="ocr-progress-zone">กำลังเตรียมอ่านเลข...</strong>
+                  <span id="ocr-progress-pct" class="ocr-progress-pct">0%</span>
+                </div>
+                <div class="ocr-progress-track" aria-hidden="true">
+                  <div class="ocr-progress-fill" id="ocr-progress-fill" style="width: 0%"></div>
+                </div>
+                <div class="ocr-progress-meta">
+                  <span id="ocr-progress-elapsed">ผ่านไป 0.0 วิ</span>
+                  <span id="ocr-progress-eta">กำลังประเมินเวลา...</span>
+                </div>
+              </div>
             </div>
           </aside>
         </div>
@@ -305,7 +318,10 @@
               <span class="status-badge" id="verify-status-badge">-</span>
             </div>
             <div class="health-metrics" id="verify-health-metrics">
-              <span>รวมทั้งแผ่น (ช่องบน): <strong id="metric-grand-target">-</strong></span>
+              <label class="inline-edit-metric" title="แก้ไขยอดรวมทั้งแผ่น (บันทึกอัตโนมัติ)">
+                รวมทั้งแผ่น (ช่องบน):
+                <input type="number" min="0" step="1" id="metric-grand-target-input" class="inline-num-input" placeholder="ยังไม่ระบุ">
+              </label>
               <span>ผลรวมทุกแถวที่กรอก: <strong id="metric-grand-actual">0</strong></span>
               <span>ส่วนต่าง: <strong id="metric-grand-diff">-</strong></span>
               <span class="pill-count err" id="metric-error-count">ผิด 0</span>
@@ -511,8 +527,8 @@
                   </select>
                 </label>
                 <label class="field">
-                  <span>ตัวเลข</span>
-                  <input type="text" id="rest-number" required pattern="[0-9]+" maxlength="3" placeholder="เช่น 123" class="mono-input">
+                  <span>ตัวเลข (ใส่ได้หลายเลข คั่นด้วย , หรือเว้นวรรค)</span>
+                  <input type="text" id="rest-number" required placeholder="เช่น 12, 21, 59, 95" class="mono-input">
                 </label>
                 <label class="field">
                   <span>ตัวคูณจ่าย</span>
@@ -599,6 +615,62 @@
           </div>
         </div>
       </div>
+
+      <!-- Per-Draw Summary Card (สรุปยอดรวมทั้งงวด) -->
+      <div class="card draw-summary-card" id="draw-summary-card">
+        <div class="card-header">
+          <h2>สรุปยอดรวมทั้งงวด (<span id="draw-summary-title">ยังไม่เลือกงวด</span>)</h2>
+          <div class="inline-controls">
+            <span class="muted-text" id="draw-summary-counts">0 แผ่น</span>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-draw-summary">รีเฟรชสรุป</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid draw-summary-kpis">
+          <div class="kpi-card">
+            <div class="kpi-label">ยอดซื้อรวมทั้งงวด (Gross)</div>
+            <div class="kpi-value" id="dsum-gross">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">ส่วนลดรวม (Discount)</div>
+            <div class="kpi-value" id="dsum-discount">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">ยอดสุทธิที่ต้องเก็บ (Net Cost)</div>
+            <div class="kpi-value" id="dsum-net-cost">0</div>
+          </div>
+          <div class="kpi-card kpi-gold">
+            <div class="kpi-label">ยอดถูกรางวัลรวม (Payout)</div>
+            <div class="kpi-value" id="dsum-payout">0</div>
+          </div>
+          <div class="kpi-card" id="dsum-profit-card">
+            <div class="kpi-label" id="dsum-profit-label">กำไร/ขาดทุน เจ้ามือรวม</div>
+            <div class="kpi-value" id="dsum-profit">0</div>
+            <div class="kpi-sub" id="dsum-profit-sub"></div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table compact-table">
+            <thead>
+              <tr>
+                <th>แผ่น</th>
+                <th>ลูกค้า</th>
+                <th>สถานะ</th>
+                <th class="num">ถูกรางวัล</th>
+                <th class="num">ยอดซื้อ</th>
+                <th class="num">ส่วนลด</th>
+                <th class="num">ยอดสุทธิ</th>
+                <th class="num">เงินรางวัล</th>
+                <th class="num">กำไร/ขาดทุนเจ้ามือ</th>
+              </tr>
+            </thead>
+            <tbody id="draw-summary-tbody">
+              <tr><td colspan="9" class="empty-cell">เลือกงวดด้านบนเพื่อดูสรุปยอดรวมทั้งงวด</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </section>
   </main>
 
@@ -655,7 +727,21 @@
     </div>
   </div>
 
-  <script src="/static/canvas_zones.js?v=4"></script>
-  <script src="/static/app.js?v=4"></script>
+  <!-- Crop Zoom Preview Modal -->
+  <div id="crop-zoom-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="crop-zoom-title">
+    <div class="modal-box crop-zoom-box">
+      <div class="modal-header-row">
+        <h3 id="crop-zoom-title" class="audit-modal-title">ขยายดูภาพลายมือ (2.5×)</h3>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-close-crop-zoom">ปิด</button>
+      </div>
+      <div class="crop-zoom-stage">
+        <img id="crop-zoom-img" src="" alt="ภาพขยายลายมือ">
+      </div>
+      <div class="muted-text crop-zoom-hint">คลิกนอกกรอบหรือกด Esc เพื่อปิด</div>
+    </div>
+  </div>
+
+  <script src="/static/canvas_zones.js?v=5"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>

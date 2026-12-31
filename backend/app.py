@@ -6,10 +6,13 @@ import csv
 import io
 import json
 import tempfile
+import threading
+import time
+import uuid
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import openpyxl
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
@@ -32,9 +35,15 @@ from .calculator import (
     validate_sheet_checksums,
 )
 from .database import Database
-from .image_ops import detect_grid, slice_zone_rows
+from .image_ops import detect_grid, save_zone_strip, slice_zone_rows
 from .inbox_watcher import InboxWatcher, import_image_file
-from .ocr_engine import OCREngineUnavailableError, get_ocr_engine, list_ocr_engines
+from .ocr_engine import (
+    HybridLocalOCREngine,
+    OCREngineUnavailableError,
+    OCRResult,
+    get_ocr_engine,
+    list_ocr_engines,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +107,12 @@ class ZoneItem(BaseModel):
 
 class ZonesSaveRequest(BaseModel):
     zones: list[ZoneItem]
+
+
+class ZonePatchRequest(BaseModel):
+    expected_subtotal: int | None = None
+    category: str | None = None
+    label: str | None = None
 
 
 class OCRRunRequest(BaseModel):
@@ -166,6 +181,241 @@ def _get_rules_for_sheet(db: Database, sheet: dict[str, Any], override_rule_set_
     return rule_set
 
 
+def _build_entry_and_raw(
+    z: dict[str, Any],
+    row: dict[str, Any],
+    num_res: OCRResult,
+    price_res: OCRResult,
+    rules_map: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    avg_conf = ((num_res.confidence + price_res.confidence) / Decimal("2")).quantize(
+        Decimal("0.0001")
+    )
+    verified_price_int: int | None = None
+    if price_res.text and price_res.text.isdigit():
+        verified_price_int = int(price_res.text)
+
+    flags: list[str] = []
+    _, cfg = resolve_category_rule(z["category"], rules_map)
+    if cfg and len(num_res.text) != int(cfg.get("digits", 0)):
+        flags.append(
+            f"DIGIT_LENGTH_MISMATCH:expected_{cfg.get('digits')}_got_{len(num_res.text)}"
+        )
+    if verified_price_int is None or verified_price_int <= 0:
+        flags.append("MISSING_OR_INVALID_PRICE")
+
+    entry_dict = {
+        "zone_id": z["id"],
+        "row_index": row["row_index"],
+        "category": z["category"],
+        "raw_ocr_number": num_res.raw_text,
+        "raw_ocr_price": price_res.raw_text,
+        "ocr_confidence": str(avg_conf),
+        "verified_number": num_res.text,
+        "verified_price": verified_price_int,
+        "number_crop_path": row["number_crop_path"],
+        "price_crop_path": row["price_crop_path"],
+        "is_blank": False,
+        "is_verified": False,
+        "flags": flags,
+    }
+    raw_row = {
+        "row_index": row["row_index"],
+        "raw_number": num_res.raw_text,
+        "clean_number": num_res.text,
+        "raw_price": price_res.raw_text,
+        "clean_price": price_res.text,
+        "confidence": str(avg_conf),
+    }
+    return entry_dict, raw_row
+
+
+def _execute_sheet_ocr(
+    db: Database,
+    sheet_id: int,
+    engine_name: str,
+    skip_blank: bool = True,
+    ink_threshold: float = 0.008,
+    progress_cb: Callable[[int, int, str, int, int], None] | None = None,
+    only_zone_id: int | None = None,
+) -> dict[str, Any]:
+    """Shared OCR execution helper for sync, background-job, and single-zone OCR."""
+    sheet = db.get_sheet(sheet_id)
+    if sheet is None:
+        raise HTTPException(status_code=404, detail="Sheet not found.")
+    all_zones = db.list_zones(sheet_id)
+    if not all_zones:
+        raise HTTPException(status_code=400, detail="Define at least one category zone before running OCR.")
+
+    if only_zone_id is not None:
+        target_zones = [z for z in all_zones if z["id"] == only_zone_id]
+        if not target_zones:
+            raise HTTPException(status_code=404, detail="Zone not found on this sheet.")
+    else:
+        target_zones = all_zones
+
+    img_path = Path(sheet["stored_path"])
+    if not img_path.exists():
+        raise HTTPException(status_code=404, detail="Stored sheet image file is missing.")
+
+    try:
+        engine = get_ocr_engine(engine_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    available, status_msg = engine.is_available()
+    if not available:
+        raise HTTPException(status_code=503, detail=status_msg)
+
+    rule_set = _get_rules_for_sheet(db, sheet)
+    rules_map = rule_set["rules"]
+
+    # Slice all target zones upfront so we keep every cell crop thumbnail in Tab 3
+    # and know exact total row count for accurate ETA reporting.
+    zone_slices: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    for z in target_zones:
+        sliced_rows = slice_zone_rows(
+            img_path,
+            z,
+            config.CROPS_DIR,
+            sheet_id=sheet_id,
+            zone_id=z["id"],
+            skip_blank=skip_blank,
+            ink_threshold=ink_threshold,
+        )
+        zone_slices.append((z, sliced_rows))
+
+    total_zones = len(zone_slices)
+    total_rows = sum(len(rows) for _, rows in zone_slices)
+    done_rows = 0
+
+    new_entries: list[dict[str, Any]] = []
+    zone_logs: list[dict[str, Any]] = []
+
+    try:
+        for z_idx, (z, sliced_rows) in enumerate(zone_slices):
+            z_label = z.get("label") or z.get("category") or f"โซน {z_idx + 1}"
+            _, cfg = resolve_category_rule(z["category"], rules_map)
+            expected_digits = int(cfg["digits"]) if cfg and cfg.get("digits") else None
+            zone_raw_rows: list[dict[str, Any]] = []
+
+            if progress_cb is not None:
+                progress_cb(z_idx, total_zones, z_label, done_rows, total_rows)
+
+            if engine.name == "ollama" and sliced_rows:
+                # 10x-15x faster: one compact zone-strip VLM call per column pair
+                strip_path = config.CROPS_DIR / f"sheet_{sheet_id}" / f"zone_{z['id']}_strip.jpg"
+                save_zone_strip(img_path, z, strip_path, max_width=480)
+                strip_rows = engine.recognize_zone_strip(
+                    strip_path,
+                    expected_rows=len(sliced_rows),
+                    expected_digits=expected_digits,
+                )
+                for r_idx, row in enumerate(sliced_rows):
+                    if r_idx < len(strip_rows):
+                        sr = strip_rows[r_idx]
+                        num_res = OCRResult(
+                            text=sr.number,
+                            raw_text=sr.raw_number,
+                            confidence=sr.confidence if sr.number else Decimal("0"),
+                        )
+                        price_res = OCRResult(
+                            text=sr.price,
+                            raw_text=sr.raw_price,
+                            confidence=sr.confidence if sr.price else Decimal("0"),
+                        )
+                    else:
+                        num_res = OCRResult(text="", raw_text="", confidence=Decimal("0"))
+                        price_res = OCRResult(text="", raw_text="", confidence=Decimal("0"))
+                    entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
+                    new_entries.append(entry_dict)
+                    zone_raw_rows.append(raw_row)
+                    done_rows += 1
+            else:
+                for row in sliced_rows:
+                    if isinstance(engine, HybridLocalOCREngine):
+                        num_res, price_res = engine.recognize_zone_pair(
+                            row["number_crop_path"],
+                            row["price_crop_path"],
+                            expected_digits=expected_digits,
+                        )
+                    else:
+                        num_res, price_res = engine.recognize_zone_pair(
+                            row["number_crop_path"],
+                            row["price_crop_path"],
+                        )
+                    entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
+                    new_entries.append(entry_dict)
+                    zone_raw_rows.append(raw_row)
+                    done_rows += 1
+                    if progress_cb is not None and (done_rows % 5 == 0 or done_rows == total_rows):
+                        progress_cb(z_idx, total_zones, z_label, done_rows, total_rows)
+
+            zone_logs.append(
+                {"zone_id": z["id"], "category": z["category"], "rows": zone_raw_rows}
+            )
+            if progress_cb is not None:
+                progress_cb(z_idx + 1, total_zones, z_label, done_rows, total_rows)
+    except OCREngineUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    if only_zone_id is not None:
+        saved_entries = db.replace_zone_entries(sheet_id, only_zone_id, new_entries)
+        # Merge updated zone log into existing raw_ocr_json when available
+        existing_log: dict[str, Any] = {"engine": sheet.get("ocr_engine") or engine.name, "zones": []}
+        if sheet.get("raw_ocr_json"):
+            try:
+                parsed = json.loads(sheet["raw_ocr_json"])
+                if isinstance(parsed, dict) and isinstance(parsed.get("zones"), list):
+                    existing_log = parsed
+            except json.JSONDecodeError:
+                pass
+        existing_zones = [
+            zl for zl in existing_log.get("zones", []) if zl.get("zone_id") != only_zone_id
+        ]
+        existing_zones.extend(zone_logs)
+        existing_log["zones"] = existing_zones
+        next_status = sheet.get("status")
+        if next_status in ("NEW", "ZONED"):
+            next_status = "OCR_DONE"
+        updated_sheet = db.update_sheet(
+            sheet_id,
+            ocr_engine=engine.name,
+            raw_ocr_json=json.dumps(existing_log, ensure_ascii=False),
+            status=next_status,
+        )
+        checksums = validate_sheet_checksums(
+            all_zones, saved_entries, (updated_sheet or sheet).get("grand_total"), rules_map=rules_map
+        )
+        return {
+            "sheet": _decorate_sheet(updated_sheet or sheet),
+            "zone": target_zones[0],
+            "engine": engine.name,
+            "entry_count": len(new_entries),
+            "entries": [_decorate_entry(e) for e in saved_entries],
+            "checksums": checksums,
+        }
+
+    saved_entries = db.replace_entries(sheet_id, new_entries)
+    raw_log: dict[str, Any] = {"engine": engine.name, "zones": zone_logs}
+    updated_sheet = db.update_sheet(
+        sheet_id,
+        ocr_engine=engine.name,
+        raw_ocr_json=json.dumps(raw_log, ensure_ascii=False),
+        status="OCR_DONE",
+    )
+    checksums = validate_sheet_checksums(
+        all_zones, saved_entries, (updated_sheet or sheet).get("grand_total"), rules_map=rules_map
+    )
+    return {
+        "sheet": _decorate_sheet(updated_sheet or sheet),
+        "engine": engine.name,
+        "entry_count": len(saved_entries),
+        "entries": [_decorate_entry(e) for e in saved_entries],
+        "checksums": checksums,
+    }
+
+
 # ---------------------------------------------------------------------------
 # App Factory (enables clean isolated pytest instances)
 # ---------------------------------------------------------------------------
@@ -206,6 +456,8 @@ def create_app(
     )
     app.state.db = db
     app.state.watcher = watcher
+    app.state.ocr_jobs: dict[int, dict[str, Any]] = {}
+    app.state.ocr_jobs_lock = threading.Lock()
 
     app.add_middleware(
         CORSMiddleware,
@@ -282,6 +534,13 @@ def create_app(
         if draw is None:
             raise HTTPException(status_code=404, detail="Draw period not found.")
         return draw
+
+    @app.get("/api/draws/{draw_id}/summary")
+    def get_draw_summary(draw_id: int) -> dict[str, Any]:
+        summary = db.get_draw_summary(draw_id)
+        if summary is None:
+            raise HTTPException(status_code=404, detail="Draw period not found.")
+        return summary
 
     @app.put("/api/draws/{draw_id}/winning")
     def set_draw_winning(draw_id: int, payload: WinningUpdateRequest) -> dict[str, Any]:
@@ -604,17 +863,85 @@ def create_app(
         saved = db.replace_zones(sheet_id, copied)
         return {"sheet_id": sheet_id, "copied_from": source_sheet_id, "zones": saved}
 
+    @app.patch("/api/sheets/{sheet_id}/zones/{zone_id}")
+    def patch_zone(sheet_id: int, zone_id: int, payload: ZonePatchRequest) -> dict[str, Any]:
+        sheet = db.get_sheet(sheet_id)
+        if sheet is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        before_zone = db.get_zone(sheet_id, zone_id)
+        if before_zone is None:
+            raise HTTPException(status_code=404, detail="Zone not found.")
+
+        updates = payload.model_dump(exclude_unset=True)
+        rule_set = _get_rules_for_sheet(db, sheet)
+        if "category" in updates and updates["category"] is not None:
+            canonical, cfg = resolve_category_rule(updates["category"], rule_set["rules"])
+            if cfg is None or canonical is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unknown category {updates['category']!r} for rule set '{rule_set['name']}'.",
+                )
+            updates["category"] = canonical
+
+        updated_zone = db.update_zone(sheet_id, zone_id, **updates)
+        if updated_zone is None:
+            raise HTTPException(status_code=404, detail="Zone not found.")
+
+        changed = [k for k in updates if before_zone.get(k) != updated_zone.get(k)]
+        if changed:
+            db.add_audit_log(
+                "zone",
+                zone_id,
+                "UPDATE",
+                f"Updated zone #{zone_id} on sheet #{sheet_id}: {', '.join(changed)}",
+                before={k: before_zone.get(k) for k in changed},
+                after={k: updated_zone.get(k) for k in changed},
+            )
+
+        zones = db.list_zones(sheet_id)
+        entries = db.list_entries(sheet_id)
+        checksums = validate_sheet_checksums(
+            zones, entries, sheet.get("grand_total"), rules_map=rule_set["rules"]
+        )
+        return {"zone": updated_zone, "checksums": checksums}
+
+    @app.post("/api/sheets/{sheet_id}/zones/{zone_id}/ocr")
+    def run_single_zone_ocr(
+        sheet_id: int, zone_id: int, payload: OCRRunRequest | None = None
+    ) -> dict[str, Any]:
+        req = payload or OCRRunRequest()
+        return _execute_sheet_ocr(
+            db,
+            sheet_id,
+            req.engine,
+            skip_blank=req.skip_blank,
+            ink_threshold=req.ink_threshold,
+            only_zone_id=zone_id,
+        )
+
     # ------------------------------------------------------------------
-    # Local OCR Execution
+    # Local OCR Execution (Sync + Background Job Progress/ETA)
     # ------------------------------------------------------------------
     @app.post("/api/sheets/{sheet_id}/ocr")
     def run_sheet_ocr(sheet_id: int, payload: OCRRunRequest) -> dict[str, Any]:
+        return _execute_sheet_ocr(
+            db,
+            sheet_id,
+            payload.engine,
+            skip_blank=payload.skip_blank,
+            ink_threshold=payload.ink_threshold,
+        )
+
+    @app.post("/api/sheets/{sheet_id}/ocr/start")
+    def start_sheet_ocr(sheet_id: int, payload: OCRRunRequest) -> dict[str, Any]:
         sheet = db.get_sheet(sheet_id)
         if sheet is None:
             raise HTTPException(status_code=404, detail="Sheet not found.")
         zones = db.list_zones(sheet_id)
         if not zones:
-            raise HTTPException(status_code=400, detail="Define at least one category zone before running OCR.")
+            raise HTTPException(
+                status_code=400, detail="Define at least one category zone before running OCR."
+            )
         img_path = Path(sheet["stored_path"])
         if not img_path.exists():
             raise HTTPException(status_code=404, detail="Stored sheet image file is missing.")
@@ -628,92 +955,131 @@ def create_app(
         if not available:
             raise HTTPException(status_code=503, detail=status_msg)
 
-        rule_set = _get_rules_for_sheet(db, sheet)
-        new_entries: list[dict[str, Any]] = []
-        raw_log: dict[str, Any] = {"engine": engine.name, "zones": []}
+        with app.state.ocr_jobs_lock:
+            existing = app.state.ocr_jobs.get(sheet_id)
+            if existing and existing.get("status") == "running":
+                return {
+                    "job_id": existing["job_id"],
+                    "status": "running",
+                    "total_zones": existing["total_zones"],
+                }
 
-        try:
-            for z in zones:
-                sliced_rows = slice_zone_rows(
-                    img_path,
-                    z,
-                    config.CROPS_DIR,
-                    sheet_id=sheet_id,
-                    zone_id=z["id"],
+            job_id = str(uuid.uuid4())
+            started_at = time.monotonic()
+            app.state.ocr_jobs[sheet_id] = {
+                "job_id": job_id,
+                "status": "running",
+                "done_zones": 0,
+                "total_zones": len(zones),
+                "done_rows": 0,
+                "total_rows": 0,
+                "current_zone_label": zones[0].get("label") or zones[0].get("category") or "",
+                "percent": 0,
+                "started_at": started_at,
+                "finished_at": None,
+                "error": None,
+                "result": None,
+            }
+
+        def _progress_cb(
+            done_zones: int, total_zones: int, zone_label: str, done_rows: int, total_rows: int
+        ) -> None:
+            with app.state.ocr_jobs_lock:
+                job = app.state.ocr_jobs.get(sheet_id)
+                if not job or job.get("job_id") != job_id:
+                    return
+                job["done_zones"] = done_zones
+                job["total_zones"] = total_zones
+                job["done_rows"] = done_rows
+                job["total_rows"] = total_rows
+                job["current_zone_label"] = zone_label
+                if total_rows > 0:
+                    job["percent"] = min(99, int(round((done_rows / total_rows) * 100)))
+                elif total_zones > 0:
+                    job["percent"] = min(99, int(round((done_zones / total_zones) * 100)))
+
+        def _worker() -> None:
+            try:
+                result = _execute_sheet_ocr(
+                    db,
+                    sheet_id,
+                    payload.engine,
                     skip_blank=payload.skip_blank,
                     ink_threshold=payload.ink_threshold,
+                    progress_cb=_progress_cb,
                 )
-                zone_raw_rows: list[dict[str, Any]] = []
-                for row in sliced_rows:
-                    num_res, price_res = engine.recognize_zone_pair(
-                        row["number_crop_path"], row["price_crop_path"]
-                    )
-                    avg_conf = ((num_res.confidence + price_res.confidence) / Decimal("2")).quantize(
-                        Decimal("0.0001")
-                    )
-                    verified_price_int: int | None = None
-                    if price_res.text and price_res.text.isdigit():
-                        verified_price_int = int(price_res.text)
+                with app.state.ocr_jobs_lock:
+                    job = app.state.ocr_jobs.get(sheet_id)
+                    if job and job.get("job_id") == job_id:
+                        job["status"] = "done"
+                        job["done_zones"] = job["total_zones"]
+                        job["percent"] = 100
+                        job["finished_at"] = time.monotonic()
+                        job["result"] = result
+            except HTTPException as exc:
+                with app.state.ocr_jobs_lock:
+                    job = app.state.ocr_jobs.get(sheet_id)
+                    if job and job.get("job_id") == job_id:
+                        job["status"] = "error"
+                        job["finished_at"] = time.monotonic()
+                        job["error"] = str(exc.detail)
+            except Exception as exc:
+                with app.state.ocr_jobs_lock:
+                    job = app.state.ocr_jobs.get(sheet_id)
+                    if job and job.get("job_id") == job_id:
+                        job["status"] = "error"
+                        job["finished_at"] = time.monotonic()
+                        job["error"] = str(exc)
 
-                    flags: list[str] = []
-                    _, cfg = resolve_category_rule(z["category"], rule_set["rules"])
-                    if cfg and len(num_res.text) != int(cfg.get("digits", 0)):
-                        flags.append(
-                            f"DIGIT_LENGTH_MISMATCH:expected_{cfg.get('digits')}_got_{len(num_res.text)}"
-                        )
-                    if verified_price_int is None or verified_price_int <= 0:
-                        flags.append("MISSING_OR_INVALID_PRICE")
+        thread = threading.Thread(target=_worker, name=f"ocr-job-{sheet_id}", daemon=True)
+        thread.start()
+        return {"job_id": job_id, "status": "running", "total_zones": len(zones)}
 
-                    new_entries.append(
-                        {
-                            "zone_id": z["id"],
-                            "row_index": row["row_index"],
-                            "category": z["category"],
-                            "raw_ocr_number": num_res.raw_text,
-                            "raw_ocr_price": price_res.raw_text,
-                            "ocr_confidence": str(avg_conf),
-                            "verified_number": num_res.text,
-                            "verified_price": verified_price_int,
-                            "number_crop_path": row["number_crop_path"],
-                            "price_crop_path": row["price_crop_path"],
-                            "is_blank": False,
-                            "is_verified": False,
-                            "flags": flags,
-                        }
-                    )
-                    zone_raw_rows.append(
-                        {
-                            "row_index": row["row_index"],
-                            "raw_number": num_res.raw_text,
-                            "clean_number": num_res.text,
-                            "raw_price": price_res.raw_text,
-                            "clean_price": price_res.text,
-                            "confidence": str(avg_conf),
-                        }
-                    )
-                raw_log["zones"].append(
-                    {"zone_id": z["id"], "category": z["category"], "rows": zone_raw_rows}
-                )
-        except OCREngineUnavailableError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+    @app.get("/api/sheets/{sheet_id}/ocr/status")
+    def get_sheet_ocr_status(sheet_id: int) -> dict[str, Any]:
+        with app.state.ocr_jobs_lock:
+            job = app.state.ocr_jobs.get(sheet_id)
+            if not job:
+                return {
+                    "status": "idle",
+                    "done_zones": 0,
+                    "total_zones": 0,
+                    "current_zone_label": "",
+                    "percent": 0,
+                    "elapsed_seconds": 0.0,
+                    "eta_seconds": None,
+                    "error": None,
+                    "result": None,
+                }
+            end_ts = job["finished_at"] if job["finished_at"] is not None else time.monotonic()
+            elapsed = max(0.0, end_ts - job["started_at"])
+            status = job["status"]
+            done_zones = int(job["done_zones"])
+            total_zones = int(job["total_zones"])
+            done_rows = int(job.get("done_rows", 0))
+            total_rows = int(job.get("total_rows", 0))
 
-        saved_entries = db.replace_entries(sheet_id, new_entries)
-        updated_sheet = db.update_sheet(
-            sheet_id,
-            ocr_engine=engine.name,
-            raw_ocr_json=json.dumps(raw_log, ensure_ascii=False),
-            status="OCR_DONE",
-        )
-        checksums = validate_sheet_checksums(
-            zones, saved_entries, (updated_sheet or sheet).get("grand_total"), rules_map=rule_set["rules"]
-        )
-        return {
-            "sheet": _decorate_sheet(updated_sheet or sheet),
-            "engine": engine.name,
-            "entry_count": len(saved_entries),
-            "entries": [_decorate_entry(e) for e in saved_entries],
-            "checksums": checksums,
-        }
+            eta: float | None = None
+            if status == "running":
+                if done_zones > 0 and total_zones > done_zones:
+                    eta = round((elapsed / done_zones) * (total_zones - done_zones), 1)
+                elif done_rows > 0 and total_rows > done_rows:
+                    eta = round((elapsed / done_rows) * (total_rows - done_rows), 1)
+            elif status == "done":
+                eta = 0.0
+
+            return {
+                "job_id": job["job_id"],
+                "status": status,
+                "done_zones": done_zones,
+                "total_zones": total_zones,
+                "current_zone_label": job["current_zone_label"],
+                "percent": int(job["percent"]),
+                "elapsed_seconds": round(elapsed, 2),
+                "eta_seconds": eta,
+                "error": job["error"],
+                "result": job["result"],
+            }
 
     # ------------------------------------------------------------------
     # Entries & Verification

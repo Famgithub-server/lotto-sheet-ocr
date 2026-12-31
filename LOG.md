@@ -242,3 +242,47 @@
      - `WAKE_ON_LAN.md`: Documented the 3-case state machine, exit codes, `LottoOCRServer` task registration, and remote start troubleshooting.
 - **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `scripts/wake_desktop.ps1` static check passed (UTF-8 BOM, CRLF, balanced delimiters, PS 5.1+ syntax, Thai alerts); `.venv/bin/pytest -v` passed (**17 passed, 0 failed**, `1.56s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` review and GitHub push.
+
+---
+
+## 2026-12-31 — Session 1 (Performance & Practical UX Upgrade Kickoff)
+
+- **Active Model:** Gemini Neon (Medium) *(Architect / Performance Auditor)*
+- **Root Cause of Slow Ollama OCR:** `backend/app.py` called `OllamaVLMEngine.recognize_zone_pair()` once per row (~130+ sequential VLM HTTP calls per sheet = ~4–5 minutes on GTX 1650), without using `recognize_zone_strip()`, `"keep_alive": "15m"`, or progress/ETA reporting.
+- **Upgrade Plan (Delegated to `Gemini Helium (High)`):**
+  1. **10x–15x Faster Ollama + Hybrid Engine:** Use single-strip `recognize_zone_strip()` per zone (9 calls instead of 130+ = ~15–25s/sheet), resize strips to max 480px width, add `"keep_alive": "15m"` & `num_predict: 512`, and add `hybrid` local engine (RapidOCR first in <2s, Ollama fallback only on empty/low-confidence/invalid-length rows).
+  2. **Live OCR Progress & ETA:** Background OCR job endpoints (`POST /api/sheets/{id}/ocr/start`, `GET /api/sheets/{id}/ocr/status`) with real-time zone progress %, elapsed time, and ETA in the UI, plus single-zone Re-OCR (`POST /api/sheets/{id}/zones/{zone_id}/ocr`).
+  3. **Practical Daily Data-Entry UX (`?v=5`):** Inline editable `รวมทั้งแผ่น` and per-zone `รวมท้ายคอลัมน์` directly on Tab 3, crop zoom preview, bulk comma/space `เลขอั้น` entry, auto-select latest draw period on Tab 1, and per-draw summary endpoint (`GET /api/draws/{id}/summary`) + summary card in UI.
+
+---
+
+## 2026-12-31 — Session 1 (Performance & Practical UX Upgrade Complete)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Changes:**
+  1. **10x–15x Faster Ollama & Hybrid Local Engine (`backend/image_ops.py`, `backend/ocr_engine.py`):**
+     - Added `save_zone_strip(image_path, zone, output_path, max_width=480)` with LAB CLAHE mild contrast boost (preserving pen ink color), aspect-preserving resize to `max_width=480`, and a crisp thin vertical guide line at `split_ratio`.
+     - Updated `OllamaVLMEngine._call_generate()` to send `"keep_alive": "15m"` and `"options": {"temperature": 0, "num_predict": 512}`.
+     - Enhanced `OllamaVLMEngine.recognize_zone_strip(..., expected_rows=..., expected_digits=...)` to prompt for compact JSON `[{"r":0,"n":"318","p":"200"}]` while accepting both compact (`r`/`n`/`p`) and full (`row`/`number`/`price`) keys.
+     - Added `HybridLocalOCREngine` (`name = "hybrid"`) running `RapidOCREngine` first and falling back to `OllamaVLMEngine.recognize_zone_pair()` only when text is empty, wrong digit length, invalid/non-positive price, or confidence `< 0.75`. Registered `"hybrid"` in `get_ocr_engine()` and `list_ocr_engines()`.
+  2. **Background OCR Progress/ETA, Single-Zone Re-OCR, Zone Patch & Draw Summary (`backend/database.py`, `backend/app.py`):**
+     - Added `get_zone()`, `update_zone()`, `replace_zone_entries()` (shared `_insert_entries_rows()`), and exact `Decimal` `get_draw_summary(draw_id)` (excluding soft-deleted sheets) in `backend/database.py`.
+     - Extracted shared `_execute_sheet_ocr()` helper in `backend/app.py`: uses single-strip `recognize_zone_strip()` **once per zone** for `ollama` (while still slicing cell crop thumbnails for Tab 3), passes `expected_digits` for `hybrid`, and reports live zone/row progress via `progress_cb`.
+     - Preserved synchronous `POST /api/sheets/{sheet_id}/ocr` and added:
+       - `POST /api/sheets/{sheet_id}/ocr/start` + `GET /api/sheets/{sheet_id}/ocr/status` (background thread + live `percent`, `done_zones`, `total_zones`, `current_zone_label`, `elapsed_seconds`, `eta_seconds`).
+       - `POST /api/sheets/{sheet_id}/zones/{zone_id}/ocr` (single-zone re-OCR preserving all other zones).
+       - `PATCH /api/sheets/{sheet_id}/zones/{zone_id}` (inline update for `expected_subtotal`/`category`/`label` with audit logging and refreshed checksums).
+       - `GET /api/draws/{draw_id}/summary` (exact `Decimal` per-draw aggregation and `by_sheet` breakdown).
+  3. **Practical Daily Data-Entry UX (`frontend/` — Cache-Busted to `?v=5`):**
+     - `frontend/index.html`, `frontend/styles.css`, `frontend/app.js`:
+       - Bumped asset URLs to `?v=5`.
+       - **Tab 1:** Auto-selects newest draw period in `#upload-draw-id` and retains selection across uploads.
+       - **Tab 2:** Live OCR progress card (`#ocr-progress-card`) polling `/ocr/status` every 700ms (with an early 250ms initial tick) showing progress bar, `%`, zone counter, elapsed time, and ETA, auto-transitioning to Tab 3 on completion; Thai speed/accuracy hints in the OCR engine selector.
+       - **Tab 3:** Inline editable `รวมทั้งแผ่น` (`#metric-grand-target-input`) in checksum banner, inline editable `รวมท้ายคอลัมน์` (`data-zsubtotal-input`) in each zone header, single-zone Re-OCR button (`อ่านโซนนี้ใหม่`), click-to-zoom crop preview modal (`#crop-zoom-modal`), and pressing `Enter` on the last row's Price input in a zone auto-appends a new row and focuses its Number input.
+       - **Tab 4:** Bulk `เลขอั้น` entry (comma/space separated numbers) and full-width `สรุปยอดรวมทั้งงวด` summary card (`#draw-summary-card`) with KPI totals and per-customer breakdown table.
+  4. **Tests (`tests/test_api_and_image.py`):**
+     - Updated `test_frontend_static_assets_served` to assert `?v=5` and new UI elements.
+     - Fixed misplaced tail assertions in `test_init_db_migrates_legacy_sheets_missing_deleted_at`.
+     - Added `test_async_ocr_job_zone_patch_single_zone_reocr_and_draw_summary`, `test_ollama_zone_strip_compact_json_and_hybrid_fallback`, and `test_execute_sheet_ocr_uses_single_strip_for_ollama`.
+- **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**20 passed, 0 failed**, `2.40s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` review and GitHub push.

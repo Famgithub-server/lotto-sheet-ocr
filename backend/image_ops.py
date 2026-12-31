@@ -415,3 +415,53 @@ def slice_zone_rows(
         )
 
     return rows
+
+
+def save_zone_strip(
+    image_path: str | Path,
+    zone: dict[str, Any],
+    output_path: str | Path,
+    *,
+    max_width: int = 480,
+) -> Path:
+    """Crop a full zone column pair into a single compact high-contrast strip for VLM OCR.
+
+    Preserves color channels (so blue/red handwriting remains distinct from printed
+    black grid lines), gently enhances contrast, resizes down to ``max_width``
+    preserving aspect ratio, and draws a thin subtle vertical divider at ``split_ratio``.
+    """
+    img = read_image(image_path)
+    img_h, img_w = img.shape[:2]
+
+    zx = max(0.0, min(1.0, float(zone["x"])))
+    zy = max(0.0, min(1.0, float(zone["y"])))
+    zw = max(0.001, min(1.0 - zx, float(zone["w"])))
+    zh = max(0.001, min(1.0 - zy, float(zone["h"])))
+    split_ratio = max(0.1, min(0.9, float(zone.get("split_ratio", 0.55))))
+
+    px1 = int(round(zx * img_w))
+    py1 = int(round(zy * img_h))
+    px2 = min(img_w, max(px1 + 2, int(round((zx + zw) * img_w))))
+    py2 = min(img_h, max(py1 + 2, int(round((zy + zh) * img_h))))
+
+    roi = img[py1:py2, px1:px2]
+
+    # Mild contrast enhancement on lightness channel so faint handwriting pops
+    # while preserving pen ink color (blue/red/black).
+    lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8))
+    l_enhanced = clahe.apply(l_ch)
+    strip = cv2.cvtColor(cv2.merge((l_enhanced, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+    sh, sw = strip.shape[:2]
+    if max_width > 0 and sw > max_width:
+        scale = float(max_width) / float(sw)
+        new_h = max(1, int(round(sh * scale)))
+        strip = cv2.resize(strip, (int(max_width), new_h), interpolation=cv2.INTER_AREA)
+
+    # Draw a thin subtle vertical guide line at split_ratio after resize so it stays crisp.
+    split_x = max(1, min(strip.shape[1] - 1, int(round(strip.shape[1] * split_ratio))))
+    cv2.line(strip, (split_x, 0), (split_x, strip.shape[0] - 1), (150, 150, 150), 1)
+
+    return write_image(output_path, strip, quality=92)

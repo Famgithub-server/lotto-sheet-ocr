@@ -58,6 +58,14 @@
     justCalculated: false,
     isCalculating: false,
     lastOfflineToastAt: 0,
+    ocrPollTimer: null,
+  };
+
+  const OCR_ENGINE_LABELS = {
+    rapidocr: "RapidOCR (เร็วมาก ~2 วิ/แผ่น)",
+    hybrid: "Hybrid: RapidOCR + Ollama (เร็ว+แม่น ~5–12 วิ/แผ่น)",
+    ollama: "Ollama qwen2.5vl:3b โหมดแถบคอลัมน์ (~15–25 วิ/แผ่น)",
+    mock: "mock (ทดสอบ)",
   };
 
   // -------------------------------------------------------------------------
@@ -264,14 +272,15 @@
       }
       ocrPill.title = engines.map((e) => `${e.name}: ${e.available ? "OK" : "OFF"} - ${e.message}`).join("\n");
 
-      // Populate OCR engine dropdown in Tab 2
+      // Populate OCR engine dropdown in Tab 2 with clear Thai speed/accuracy hints
       const sel = $("mapper-ocr-engine");
       const preferred = info.default_ocr_engine || "rapidocr";
       sel.innerHTML = engines
         .map((e) => {
-          const statusTag = e.available ? "พร้อมใช้" : "ไม่พร้อมใช้";
+          const baseLabel = OCR_ENGINE_LABELS[e.name] || e.name;
+          const statusTag = e.available ? "" : " — ไม่พร้อมใช้";
           const isSel = e.name === preferred ? "selected" : "";
-          return `<option value="${esc(e.name)}" ${isSel}>${esc(e.name)} (${statusTag})</option>`;
+          return `<option value="${esc(e.name)}" ${isSel}>${esc(baseLabel)}${statusTag}</option>`;
         })
         .join("");
       // Prefer first available engine if default is unavailable
@@ -297,7 +306,13 @@
   async function refreshDraws() {
     try {
       state.draws = await apiFetch("/api/draws");
-      $("upload-draw-id").innerHTML = drawOptionsHtml($("upload-draw-id").value);
+      const uploadSel = $("upload-draw-id");
+      let uploadVal = uploadSel.value;
+      // Auto-select the newest draw period in Tab 1 so users don't forget it on upload
+      if (!uploadVal && state.draws.length) {
+        uploadVal = String(state.draws[0].id);
+      }
+      uploadSel.innerHTML = drawOptionsHtml(uploadVal);
       $("mapper-draw-id").innerHTML = drawOptionsHtml(state.activeSheet?.draw_period_id, "-- ไม่ระบุ --");
     } catch (err) {
       showToast(`โหลดรายชื่องวดไม่สำเร็จ: ${err.message}`, "err");
@@ -457,7 +472,13 @@
       try {
         const created = await apiFetch("/api/sheets/upload", { method: "POST", body: fd });
         showToast(`อัปโหลดแผ่นหวย #${created.id} สำเร็จ`, "ok");
+        const prevDrawId = $("upload-draw-id").value;
         $("upload-form").reset();
+        if (prevDrawId) {
+          $("upload-draw-id").value = prevDrawId;
+        } else if (state.draws.length) {
+          $("upload-draw-id").value = String(state.draws[0].id);
+        }
         setSelectedFile(null);
         await refreshSheets();
         await openSheet(created.id, "mapper");
@@ -853,44 +874,136 @@
       }
     });
 
-    // Save Zones & Run OCR
+    function stopOcrPolling() {
+      if (state.ocrPollTimer) {
+        clearInterval(state.ocrPollTimer);
+        state.ocrPollTimer = null;
+      }
+    }
+
+    function updateOcrProgressUI(status) {
+      const card = $("ocr-progress-card");
+      const zoneEl = $("ocr-progress-zone");
+      const pctEl = $("ocr-progress-pct");
+      const fillEl = $("ocr-progress-fill");
+      const elapsedEl = $("ocr-progress-elapsed");
+      const etaEl = $("ocr-progress-eta");
+      card.classList.remove("hidden");
+
+      const doneZ = Number(status.done_zones || 0);
+      const totalZ = Number(status.total_zones || 0);
+      const curZ = Math.min(totalZ, doneZ + (status.status === "running" ? 1 : 0));
+      const pct = Math.max(0, Math.min(100, Number(status.percent || 0)));
+      const label = status.current_zone_label ? ` (${status.current_zone_label})` : "";
+
+      if (status.status === "done") {
+        zoneEl.textContent = `อ่านครบ ${totalZ}/${totalZ} โซนเรียบร้อยแล้ว!`;
+      } else if (totalZ > 0) {
+        zoneEl.textContent = `กำลังอ่านโซน ${curZ}/${totalZ}${label}`;
+      } else {
+        zoneEl.textContent = "กำลังเริ่มอ่านเลข...";
+      }
+
+      pctEl.textContent = `${pct}%`;
+      fillEl.style.width = `${pct}%`;
+
+      const elapsed = Number(status.elapsed_seconds || 0);
+      elapsedEl.textContent = `ผ่านไป ${elapsed.toFixed(1)} วิ`;
+
+      if (status.status === "done") {
+        etaEl.textContent = "เสร็จสิ้น";
+      } else if (status.eta_seconds !== null && status.eta_seconds !== undefined && Number.isFinite(Number(status.eta_seconds))) {
+        const etaRounded = Math.max(1, Math.round(Number(status.eta_seconds)));
+        etaEl.textContent = `เหลืออีกประมาณ ~${etaRounded} วินาที`;
+      } else {
+        etaEl.textContent = "กำลังประเมินเวลา...";
+      }
+    }
+
+    // Save Zones & Run OCR (Async Background Job with Live Progress & ETA)
     $("btn-save-and-ocr").addEventListener("click", async () => {
       if (!state.activeZones.length) {
         showToast("กรุณาลากอย่างน้อย 1 โซนก่อนสั่งอ่านเลข (Run OCR)", "warn");
         return;
       }
       const btn = $("btn-save-and-ocr");
+      const progressCard = $("ocr-progress-card");
       const origHtml = btn.innerHTML;
+      const targetSheetId = state.activeSheetId;
       btn.disabled = true;
       btn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>กำลังบันทึก &amp; อ่านเลข...</span>';
+      stopOcrPolling();
+
+      const resetBtn = () => {
+        stopOcrPolling();
+        btn.disabled = false;
+        btn.innerHTML = origHtml;
+      };
+
       try {
         await saveZonesToBackend();
         const engine = $("mapper-ocr-engine").value || "rapidocr";
         const skipBlank = $("mapper-skip-blank").checked;
-        const ocrRes = await apiFetch(`/api/sheets/${state.activeSheetId}/ocr`, {
+        const startRes = await apiFetch(`/api/sheets/${targetSheetId}/ocr/start`, {
           method: "POST",
           body: JSON.stringify({ engine, skip_blank: skipBlank }),
         });
-        state.activeSheet = ocrRes.sheet;
-        state.activeEntries = ocrRes.entries || [];
-        state.activeChecksums = ocrRes.checksums || null;
-        state.activeCalculations = [];
-        state.activeCalcSummary = null;
-        state.entriesDirty = false;
-        state.dirtyEntryKeys.clear();
-        state.lastErrorCursor = -1;
 
-        showToast(`อ่านเลขเสร็จสิ้น (${ocrRes.engine}): พบ ${ocrRes.entry_count} แถว`, "ok");
-        renderVerifyTab();
-        switchTab("verify");
-        refreshSheets();
+        updateOcrProgressUI({
+          status: "running",
+          done_zones: 0,
+          total_zones: startRes.total_zones || state.activeZones.length,
+          current_zone_label: "",
+          percent: 0,
+          elapsed_seconds: 0,
+          eta_seconds: null,
+        });
+
+        const pollOnce = async () => {
+          try {
+            const st = await apiFetch(`/api/sheets/${targetSheetId}/ocr/status`);
+            updateOcrProgressUI(st);
+
+            if (st.status === "done" && st.result) {
+              const ocrRes = st.result;
+              resetBtn();
+              state.activeSheet = ocrRes.sheet;
+              state.activeEntries = ocrRes.entries || [];
+              state.activeChecksums = ocrRes.checksums || null;
+              state.activeCalculations = [];
+              state.activeCalcSummary = null;
+              state.entriesDirty = false;
+              state.dirtyEntryKeys.clear();
+              state.lastErrorCursor = -1;
+
+              showToast(`อ่านเลขเสร็จสิ้น (${ocrRes.engine}): พบ ${ocrRes.entry_count} แถว`, "ok");
+              setTimeout(() => progressCard.classList.add("hidden"), 400);
+              renderVerifyTab();
+              switchTab("verify");
+              refreshSheets();
+            } else if (st.status === "error") {
+              resetBtn();
+              progressCard.classList.add("hidden");
+              showToast(`รัน OCR ไม่สำเร็จ: ${st.error || "Unknown error"}`, "err", 6000);
+            }
+          } catch (pollErr) {
+            resetBtn();
+            progressCard.classList.add("hidden");
+            if (!pollErr.isNetworkError) {
+              showToast(`ติดตามสถานะ OCR ไม่สำเร็จ: ${pollErr.message}`, "err", 6000);
+            }
+          }
+        };
+
+        state.ocrPollTimer = setInterval(pollOnce, 700);
+        // Fire an early status check soon so fast engines (mock/rapidocr) feel instant
+        setTimeout(pollOnce, 250);
       } catch (err) {
+        resetBtn();
+        progressCard.classList.add("hidden");
         if (!err.isNetworkError) {
           showToast(`รัน OCR ไม่สำเร็จ: ${err.message}`, "err", 6000);
         }
-      } finally {
-        btn.disabled = false;
-        btn.innerHTML = origHtml;
       }
     });
   }
@@ -960,13 +1073,17 @@
     }
     const targetRaw = state.activeSheet.grand_total;
     const banner = $("checksum-health-banner");
-    const targetEl = $("metric-grand-target");
+    const targetInput = $("metric-grand-target-input");
     const actualEl = $("metric-grand-actual");
     const diffEl = $("metric-grand-diff");
     const errEl = $("metric-error-count");
     const warnEl = $("metric-warn-count");
 
     actualEl.textContent = fmtNumberStr(centsToStr(grandActualCents));
+
+    if (targetInput && document.activeElement !== targetInput) {
+      targetInput.value = targetRaw !== null && targetRaw !== undefined && targetRaw !== "" ? String(targetRaw) : "";
+    }
 
     const cs = state.activeChecksums;
     const errCount = cs ? cs.error_count : 0;
@@ -976,13 +1093,11 @@
     warnEl.textContent = `เตือน ${warnCount}`;
 
     if (targetRaw === null || targetRaw === undefined || targetRaw === "") {
-      targetEl.textContent = "ยังไม่ระบุ";
       diffEl.textContent = "-";
       banner.className = `card compact-card verify-banner ${errCount > 0 ? "health-err" : "health-warn"}`;
     } else {
       const targetCents = toCents(targetRaw);
       const diffCents = grandActualCents - targetCents;
-      targetEl.textContent = fmtNumberStr(targetRaw);
       if (diffCents === 0n) {
         diffEl.textContent = "0 (ตรงกัน)";
         banner.className = `card compact-card verify-banner ${errCount > 0 ? "health-err" : "health-ok"}`;
@@ -1125,9 +1240,17 @@
                 <span class="cat-pill" style="background:${color}">${esc(z.category)}</span>
                 <span>#${zIdx + 1} ${esc(z.label || `โซน ${zIdx + 1}`)}</span>
               </div>
-              <div>
-                <span class="muted-text">รวม: <strong id="zsum-${z.id}">${fmtNumberStr(liveSumStr)}</strong> / ${expSub !== null && expSub !== undefined ? fmtNumberStr(expSub) : "-"}</span>
+              <div class="zone-verify-controls">
+                <span class="muted-text">รวม: <strong id="zsum-${z.id}">${fmtNumberStr(liveSumStr)}</strong> /</span>
+                <input type="number" min="0" step="1" class="inline-num-input zone-sub-input"
+                  data-zsubtotal-input="${z.id}"
+                  value="${expSub !== null && expSub !== undefined ? esc(expSub) : ""}"
+                  placeholder="ท้ายคอลัมน์"
+                  title="แก้ไขยอดรวมท้ายคอลัมน์ (บันทึกทันทีเมื่อกด Enter หรือคลิกออก)">
                 <span class="checksum-badge checksum-${status}" id="zbadge-${z.id}">${esc(badgeText)}</span>
+                <button type="button" class="btn btn-secondary btn-xs" data-reocr-zone="${z.id}" title="สั่ง OCR อ่านเฉพาะโซนนี้ใหม่">
+                  อ่านโซนนี้ใหม่
+                </button>
               </div>
             </div>
             <div class="table-wrap">
@@ -1433,12 +1556,76 @@
       : '<tr><td colspan="9" class="empty-cell">ไม่มีรายการตามเงื่อนไขที่กรอง</td></tr>';
   }
 
+  function appendManualRowToZone(zoneId) {
+    const zone = state.activeZones.find((z) => z.id === zoneId);
+    if (!zone) return;
+    const existing = state.activeEntries.filter((x) => x.zone_id === zoneId);
+    const maxRow = existing.reduce((m, r) => Math.max(m, r.row_index || 0), -1);
+    const newEntry = {
+      id: null,
+      zone_id: zoneId,
+      row_index: maxRow + 1,
+      category: zone.category,
+      verified_number: "",
+      verified_price: "",
+      is_blank: false,
+      is_verified: true,
+      number_crop_url: null,
+      price_crop_url: null,
+    };
+    const key = getEntryClientKey(newEntry, state.activeEntries.length);
+    state.activeEntries.push(newEntry);
+    state.entriesDirty = true;
+    state.dirtyEntryKeys.add(key);
+    renderVerifyTab();
+    const focusInp = document.querySelector(`input[data-ekey="${CSS.escape(key)}"][data-efield="verified_number"]`);
+    if (focusInp) {
+      focusInp.focus();
+      focusInp.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
+
   function initVerifyEvents() {
     $("btn-verify-reload").addEventListener("click", () => {
       if (state.activeSheetId) openSheet(state.activeSheetId, "verify");
     });
 
     $("btn-next-error").addEventListener("click", jumpToNextError);
+
+    // Inline editable grand_total in Checksum banner
+    async function saveInlineGrandTotal() {
+      if (!state.activeSheetId) return;
+      const raw = $("metric-grand-target-input").value.trim();
+      const nextVal = raw === "" ? null : parseInt(raw, 10);
+      if (raw !== "" && (Number.isNaN(nextVal) || nextVal < 0)) {
+        showToast("ยอดรวมทั้งแผ่นต้องเป็นตัวเลขจำนวนเต็ม >= 0", "warn");
+        return;
+      }
+      if (state.activeSheet.grand_total === nextVal) return;
+      try {
+        const updated = await apiFetch(`/api/sheets/${state.activeSheetId}`, {
+          method: "PATCH",
+          body: JSON.stringify({ grand_total: nextVal }),
+        });
+        state.activeSheet = updated;
+        $("mapper-grand-total").value = updated.grand_total !== null && updated.grand_total !== undefined ? updated.grand_total : "";
+        // Also refresh server checksums cleanly
+        const entriesRes = await apiFetch(`/api/sheets/${state.activeSheetId}/entries`);
+        state.activeChecksums = entriesRes.checksums || state.activeChecksums;
+        updateLiveChecksumsBanner();
+        refreshSheets();
+        showToast("บันทึกยอดรวมทั้งแผ่นแล้ว", "ok", 2200);
+      } catch (err) {
+        showToast(`บันทึกยอดรวมไม่สำเร็จ: ${err.message}`, "err");
+      }
+    }
+    $("metric-grand-target-input").addEventListener("change", saveInlineGrandTotal);
+    $("metric-grand-target-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        e.target.blur();
+      }
+    });
 
     $("verify-zones-container").addEventListener("input", (e) => {
       const field = e.target.dataset.efield;
@@ -1452,7 +1639,47 @@
       updateZoneHeaderLive(entry.zone_id);
     });
 
-    $("verify-zones-container").addEventListener("change", (e) => {
+    $("verify-zones-container").addEventListener("change", async (e) => {
+      // Inline editable expected_subtotal per zone card header
+      if (e.target.dataset.zsubtotalInput) {
+        const zoneId = Number(e.target.dataset.zsubtotalInput);
+        const raw = e.target.value.trim();
+        const nextVal = raw === "" ? null : parseInt(raw, 10);
+        if (raw !== "" && (Number.isNaN(nextVal) || nextVal < 0)) {
+          showToast("ยอดรวมท้ายคอลัมน์ต้องเป็นตัวเลข >= 0", "warn");
+          return;
+        }
+        try {
+          const res = await apiFetch(`/api/sheets/${state.activeSheetId}/zones/${zoneId}`, {
+            method: "PATCH",
+            body: JSON.stringify({ expected_subtotal: nextVal }),
+          });
+          const zObj = state.activeZones.find((z) => z.id === zoneId);
+          if (zObj && res.zone) {
+            zObj.expected_subtotal = res.zone.expected_subtotal;
+          }
+          state.activeChecksums = res.checksums || state.activeChecksums;
+          updateZoneHeaderLive(zoneId);
+          // Handle UNSET badge when clearing subtotal
+          const badgeEl = $(`zbadge-${zoneId}`);
+          const cardEl = document.querySelector(`[data-verify-zone-id="${zoneId}"]`);
+          if (nextVal === null) {
+            if (badgeEl) {
+              badgeEl.className = "checksum-badge checksum-UNSET";
+              badgeEl.textContent = "ยังไม่ระบุยอดรวม";
+            }
+            if (cardEl) {
+              cardEl.classList.remove("zone-match", "zone-mismatch");
+              cardEl.classList.add("zone-unset");
+            }
+          }
+          showToast("บันทึกยอดรวมท้ายคอลัมน์แล้ว", "ok", 2200);
+        } catch (err) {
+          showToast(`บันทึกยอดรวมโซนไม่สำเร็จ: ${err.message}`, "err");
+        }
+        return;
+      }
+
       const field = e.target.dataset.efield;
       const eKey = e.target.dataset.ekey;
       if (field !== "is_blank" || !eKey) return;
@@ -1469,10 +1696,28 @@
       updateZoneHeaderLive(entry.zone_id);
     });
 
-    // Enter moves focus to next input cell
+    // Enter moves focus to next input cell (or auto-adds a row when on the last price input of a zone!)
     $("verify-zones-container").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.dataset.zsubtotalInput) {
+        e.preventDefault();
+        e.target.blur();
+        return;
+      }
       if (e.key === "Enter" && e.target.classList.contains("verify-input")) {
         e.preventDefault();
+        const tr = e.target.closest("tr");
+        const zoneId = tr ? Number(tr.dataset.zoneId) : null;
+        if (e.target.dataset.efield === "verified_price" && zoneId !== null) {
+          const zonePriceInputs = Array.from(
+            document.querySelectorAll(
+              `#verify-zones-container tr[data-zone-id="${zoneId}"] input.verify-input[data-efield="verified_price"]:not(:disabled)`
+            )
+          );
+          if (zonePriceInputs.length && zonePriceInputs[zonePriceInputs.length - 1] === e.target) {
+            appendManualRowToZone(zoneId);
+            return;
+          }
+        }
         const inputs = Array.from(
           document.querySelectorAll("#verify-zones-container input.verify-input:not(:disabled)")
         );
@@ -1484,8 +1729,52 @@
       }
     });
 
-    // Delete entry row & Add manual row buttons
+    // Crop Zoom, Single-Zone Re-OCR, Delete entry row & Add manual row buttons
     $("verify-zones-container").addEventListener("click", async (e) => {
+      const thumb = e.target.closest(".crop-thumb");
+      if (thumb) {
+        const modal = $("crop-zoom-modal");
+        const img = $("crop-zoom-img");
+        const title = $("crop-zoom-title");
+        img.src = thumb.src;
+        title.textContent = `ขยายดูภาพลายมือ (${thumb.alt || "ช่อง"})`;
+        modal.classList.remove("hidden");
+        return;
+      }
+
+      const reocrBtn = e.target.closest("[data-reocr-zone]");
+      if (reocrBtn) {
+        const zoneId = Number(reocrBtn.dataset.reocrZone);
+        const origHtml = reocrBtn.innerHTML;
+        const engineSel = $("mapper-ocr-engine");
+        const engine =
+          (engineSel && engineSel.value) ||
+          (state.activeSheet && state.activeSheet.ocr_engine) ||
+          "rapidocr";
+        const skipBlank = $("mapper-skip-blank") ? $("mapper-skip-blank").checked : true;
+        reocrBtn.disabled = true;
+        reocrBtn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>กำลังอ่าน...</span>';
+        try {
+          const res = await apiFetch(`/api/sheets/${state.activeSheetId}/zones/${zoneId}/ocr`, {
+            method: "POST",
+            body: JSON.stringify({ engine, skip_blank: skipBlank }),
+          });
+          state.activeSheet = res.sheet || state.activeSheet;
+          state.activeEntries = res.entries || [];
+          state.activeChecksums = res.checksums || state.activeChecksums;
+          // Clear dirty flags for rows in the re-OCR'd zone
+          state.entriesDirty = false;
+          state.dirtyEntryKeys.clear();
+          renderVerifyTab();
+          showToast(`อ่านโซนนี้ใหม่สำเร็จ (${res.engine}): ${res.entry_count} แถว`, "ok");
+        } catch (err) {
+          reocrBtn.disabled = false;
+          reocrBtn.innerHTML = origHtml;
+          showToast(`อ่านโซนนี้ใหม่ไม่สำเร็จ: ${err.message}`, "err", 5500);
+        }
+        return;
+      }
+
       const delBtn = e.target.closest("[data-delete-entry]");
       if (delBtn) {
         const eKey = delBtn.dataset.deleteEntry;
@@ -1523,30 +1812,7 @@
 
       const btn = e.target.closest("[data-add-row-zone]");
       if (!btn) return;
-      const zoneId = Number(btn.dataset.addRowZone);
-      const zone = state.activeZones.find((z) => z.id === zoneId);
-      if (!zone) return;
-      const existing = state.activeEntries.filter((x) => x.zone_id === zoneId);
-      const maxRow = existing.reduce((m, r) => Math.max(m, r.row_index || 0), -1);
-      const newEntry = {
-        id: null,
-        zone_id: zoneId,
-        row_index: maxRow + 1,
-        category: zone.category,
-        verified_number: "",
-        verified_price: "",
-        is_blank: false,
-        is_verified: true,
-        number_crop_url: null,
-        price_crop_url: null,
-      };
-      const key = getEntryClientKey(newEntry, state.activeEntries.length);
-      state.activeEntries.push(newEntry);
-      state.entriesDirty = true;
-      state.dirtyEntryKeys.add(key);
-      renderVerifyTab();
-      const focusInp = document.querySelector(`input[data-ekey="${CSS.escape(key)}"][data-efield="verified_number"]`);
-      if (focusInp) focusInp.focus();
+      appendManualRowToZone(Number(btn.dataset.addRowZone));
     });
 
     $("btn-save-entries").addEventListener("click", async () => {
@@ -1651,10 +1917,14 @@
       $("win-last2").value = "";
       $("win-bottom2").value = "";
       $("restricted-tbody").innerHTML = '<tr><td colspan="5" class="empty-cell">เลือกงวดด้านบนเพื่อดูเลขอั้น</td></tr>';
+      renderDrawSummary(null);
       return;
     }
     try {
-      const detail = await apiFetch(`/api/draws/${drawId}`);
+      const [detail, summary] = await Promise.all([
+        apiFetch(`/api/draws/${drawId}`),
+        apiFetch(`/api/draws/${drawId}/summary`),
+      ]);
       state.selectedDrawDetail = detail;
       const st = $("settings-draw-status");
       st.textContent = detail.status;
@@ -1663,9 +1933,76 @@
       $("win-last2").value = detail.prize_1st_last2 || "";
       $("win-bottom2").value = detail.prize_bottom_2 || "";
       renderRestrictedTable(detail.restricted_numbers || []);
+      renderDrawSummary(summary);
     } catch (err) {
       showToast(`โหลดข้อมูลงวดไม่สำเร็จ: ${err.message}`, "err");
     }
+  }
+
+  function renderDrawSummary(summary) {
+    const titleEl = $("draw-summary-title");
+    const countsEl = $("draw-summary-counts");
+    const tbody = $("draw-summary-tbody");
+    const profitCard = $("dsum-profit-card");
+
+    if (!summary || !summary.draw) {
+      titleEl.textContent = "ยังไม่เลือกงวด";
+      countsEl.textContent = "0 แผ่น";
+      $("dsum-gross").textContent = "0";
+      $("dsum-discount").textContent = "0";
+      $("dsum-net-cost").textContent = "0";
+      $("dsum-payout").textContent = "0";
+      $("dsum-profit").textContent = "0";
+      $("dsum-profit-sub").textContent = "";
+      profitCard.classList.remove("kpi-ok", "kpi-err");
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">เลือกงวดด้านบนเพื่อดูสรุปยอดรวมทั้งงวด</td></tr>';
+      return;
+    }
+
+    const d = summary.draw;
+    titleEl.textContent = d.label ? `${d.draw_date} (${d.label})` : d.draw_date;
+    countsEl.textContent = `ทั้งหมด ${summary.sheet_count} แผ่น • คำนวณแล้ว ${summary.calculated_sheet_count} แผ่น`;
+
+    $("dsum-gross").textContent = fmtNumberStr(summary.total_gross);
+    $("dsum-discount").textContent = fmtNumberStr(summary.total_discount);
+    $("dsum-net-cost").textContent = fmtNumberStr(summary.total_net_cost);
+    $("dsum-payout").textContent = fmtNumberStr(summary.total_payout);
+
+    const agentCents = toCents(summary.agent_net_result);
+    const custCents = toCents(summary.customer_net_result);
+    profitCard.classList.remove("kpi-ok", "kpi-err");
+    profitCard.classList.add(agentCents >= 0n ? "kpi-ok" : "kpi-err");
+    $("dsum-profit-label").textContent = agentCents >= 0n ? "กำไรเจ้ามือรวม (สุทธิ)" : "เจ้ามือจ่ายเพิ่มรวม (สุทธิ)";
+    $("dsum-profit").textContent = `${agentCents > 0n ? "+" : ""}${fmtNumberStr(summary.agent_net_result)}`;
+    $("dsum-profit-sub").textContent = `ฝั่งลูกค้ารวม: ${custCents > 0n ? "+" : ""}${fmtNumberStr(summary.customer_net_result)} • ถูกรางวัล ${summary.winning_records} ขา`;
+
+    const rows = summary.by_sheet || [];
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">ยังไม่มีแผ่นหวยในงวดนี้</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows
+      .map((r) => {
+        const sAgentCents = toCents(r.agent_net_result);
+        const profitCls = !r.has_calculation ? "muted-text" : sAgentCents >= 0n ? "text-ok" : "text-err";
+        const profitTxt = !r.has_calculation
+          ? "-"
+          : `${sAgentCents > 0n ? "+" : ""}${fmtNumberStr(r.agent_net_result)}`;
+        const cust = r.customer_name ? esc(r.customer_name) : '<span class="muted-text">(ยังไม่ระบุ)</span>';
+        return `
+          <tr>
+            <td><span class="sheet-id-tag">#${r.sheet_id}</span></td>
+            <td><strong>${cust}</strong> <span class="muted-text" style="font-size:11px">${esc(r.original_filename)}</span></td>
+            <td><span class="status-badge status-${esc(r.status)}">${esc(r.status)}</span></td>
+            <td class="num">${r.has_calculation ? esc(r.winning_records) : "-"}</td>
+            <td class="num">${r.has_calculation ? fmtNumberStr(r.gross) : "-"}</td>
+            <td class="num">${r.has_calculation ? fmtNumberStr(r.discount) : "-"}</td>
+            <td class="num">${r.has_calculation ? fmtNumberStr(r.net_cost) : "-"}</td>
+            <td class="num"><strong>${r.has_calculation ? fmtNumberStr(r.payout) : "-"}</strong></td>
+            <td class="num ${profitCls}">${profitTxt}</td>
+          </tr>`;
+      })
+      .join("");
   }
 
   function renderRestrictedTable(rows) {
@@ -1808,28 +2145,54 @@
       }
     });
 
+    $("btn-refresh-draw-summary").addEventListener("click", () => {
+      if (state.selectedDrawId) loadSelectedDrawDetail(state.selectedDrawId);
+    });
+
     $("restricted-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       if (!state.selectedDrawId) {
         showToast("กรุณาเลือกงวดก่อนเพิ่มเลขอั้น", "warn");
         return;
       }
+      const rawTokens = $("rest-number").value
+        .split(/[\s,]+/)
+        .map((t) => t.trim())
+        .filter(Boolean);
+      const numbers = rawTokens.filter((t) => /^\d+$/.test(t));
+      const invalid = rawTokens.filter((t) => !/^\d+$/.test(t));
+      if (!numbers.length) {
+        showToast("กรุณากรอกตัวเลขที่ถูกต้อง (เช่น 12, 21, 59, 95)", "warn");
+        return;
+      }
+      const btn = $("btn-add-restricted");
+      btn.disabled = true;
+      const cat = $("rest-category").value;
+      const factor = $("rest-factor").value.trim();
+      const note = $("rest-note").value.trim();
+      let addedCount = 0;
       try {
-        await apiFetch(`/api/draws/${state.selectedDrawId}/restricted`, {
-          method: "POST",
-          body: JSON.stringify({
-            category: $("rest-category").value,
-            number: $("rest-number").value.trim(),
-            payout_factor: $("rest-factor").value.trim(),
-            note: $("rest-note").value.trim(),
-          }),
-        });
+        for (const num of numbers) {
+          await apiFetch(`/api/draws/${state.selectedDrawId}/restricted`, {
+            method: "POST",
+            body: JSON.stringify({
+              category: cat,
+              number: num,
+              payout_factor: factor,
+              note,
+            }),
+          });
+          addedCount += 1;
+        }
         $("rest-number").value = "";
         $("rest-note").value = "";
         await loadSelectedDrawDetail(state.selectedDrawId);
-        showToast("เพิ่ม/อัปเดตเลขอั้นแล้ว", "ok");
+        const warnSuffix = invalid.length ? ` (ข้ามค่าที่ไม่ใช่ตัวเลข: ${invalid.join(", ")})` : "";
+        showToast(`เพิ่ม/อัปเดตเลขอั้นแล้ว ${addedCount} เลข${warnSuffix}`, "ok");
       } catch (err) {
-        showToast(`บันทึกเลขอั้นไม่สำเร็จ: ${err.message}`, "err");
+        showToast(`บันทึกเลขอั้นไม่สำเร็จ (สำเร็จไปแล้ว ${addedCount} เลข): ${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -1965,6 +2328,16 @@
     });
   }
 
+  function initCropZoomModalEvents() {
+    const modal = $("crop-zoom-modal");
+    $("btn-close-crop-zoom").addEventListener("click", () => {
+      modal.classList.add("hidden");
+    });
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) modal.classList.add("hidden");
+    });
+  }
+
   // -------------------------------------------------------------------------
   // Global Keyboard Shortcuts
   // -------------------------------------------------------------------------
@@ -1978,9 +2351,15 @@
     });
 
     window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !$("audit-log-modal").classList.contains("hidden")) {
-        $("audit-log-modal").classList.add("hidden");
-        return;
+      if (e.key === "Escape") {
+        if (!$("crop-zoom-modal").classList.contains("hidden")) {
+          $("crop-zoom-modal").classList.add("hidden");
+          return;
+        }
+        if (!$("audit-log-modal").classList.contains("hidden")) {
+          $("audit-log-modal").classList.add("hidden");
+          return;
+        }
       }
 
       const tag = (e.target && e.target.tagName) || "";
@@ -2014,6 +2393,7 @@
   async function boot() {
     initGlobalEvents();
     initAuditLogModalEvents();
+    initCropZoomModalEvents();
     initInboxEvents();
     initMapperEvents();
     initVerifyEvents();

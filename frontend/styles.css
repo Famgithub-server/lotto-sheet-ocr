@@ -1461,6 +1461,140 @@ tr.audit-winner-row.winner-pulse {
   }
 }
 
+/* ---------------- Practical Data-Entry UX (v5) ---------------- */
+.ocr-progress-card {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1.5px solid #93c5fd;
+  background: #eff6ff;
+}
+
+.ocr-progress-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #1e3a8a;
+  margin-bottom: 6px;
+}
+
+.ocr-progress-pct {
+  font-family: var(--mono);
+  font-weight: 800;
+  color: var(--primary);
+}
+
+.ocr-progress-track {
+  width: 100%;
+  height: 9px;
+  border-radius: 999px;
+  background: #dbeafe;
+  overflow: hidden;
+  margin-bottom: 6px;
+}
+
+.ocr-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2563eb 0%, #38bdf8 50%, #2563eb 100%);
+  background-size: 200% 100%;
+  animation: ocrStripeSlide 1.4s linear infinite;
+  transition: width 0.25s ease-out;
+}
+
+@keyframes ocrStripeSlide {
+  from { background-position: 0% 0; }
+  to { background-position: -200% 0; }
+}
+
+.ocr-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.inline-edit-metric {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+}
+
+.inline-num-input {
+  width: 96px;
+  padding: 3px 6px !important;
+  font-family: var(--mono) !important;
+  font-size: 13px !important;
+  font-weight: 700;
+  text-align: right;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #fff;
+}
+
+.zone-verify-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.zone-sub-input {
+  width: 78px;
+  padding: 2px 5px !important;
+  font-size: 12px !important;
+}
+
+.crop-zoom-box {
+  max-width: 680px;
+}
+
+.crop-zoom-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 180px;
+  padding: 20px;
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #f8fafc;
+  overflow: auto;
+}
+
+.crop-zoom-stage img {
+  min-width: 240px;
+  max-width: 100%;
+  width: auto;
+  height: auto;
+  max-height: 55vh;
+  object-fit: contain;
+  transform: scale(1.0);
+  image-rendering: auto;
+  border: 1px solid var(--border-light);
+  background: #fff;
+}
+
+.crop-zoom-hint {
+  margin-top: 8px;
+  text-align: center;
+}
+
+.draw-summary-card {
+  margin-top: 4px;
+}
+
+.draw-summary-kpis {
+  margin-bottom: 12px;
+}
+
+.text-ok { color: var(--ok); font-weight: 700; }
+.text-err { color: var(--err); font-weight: 700; }
+
 /* ---------------- Responsive ---------------- */
 @media (max-width: 1024px) {
   .grid-inbox-top,
