@@ -651,3 +651,41 @@
      - Updated `test_frontend_static_assets_served` to expect `?v=15`, `"จุดผิดถัดไป"`, and assert removal of `metric-review-count`, `ควรเช็กซ้ำ`, `entry-row-warn`, `data-has-warn`, `LOW_CONF_THRESHOLD`, `ไม่ค่อยมั่นใจ`, `.entry-row-warn`, `.input-warn`, `.input-focus-warn`, and `.low-conf-badge` (while retaining `data-apply-hint-number` and `.hint-pill-btn`).
 - **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**34 passed, 0 failed**, `4.16s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.
+
+---
+
+## 2026-12-31 — Session 1 (P0 Workflow Speed Suite + 1-Click WIA Printer/Scanner Integration Kickoff)
+
+- **Active Model:** Gemini Neon (Medium) *(Architect)*
+- **User Request:** Implement all P0 workflow improvements PLUS a 1-click button to scan documents directly from the Desktop's connected printer/scanner.
+- **Plan (`?v=16`, delegated to `Gemini Helium (High)`):**
+  1. **Direct Windows WIA Scanner Integration (`backend/scanner.py`, `scripts/scan_wia.ps1`, `GET /api/scanner/devices`, `POST /api/scanner/scan`):** Trigger Desktop's connected scanner at 300 DPI Grayscale/Color over LAN from the Notebook browser, auto-import into `sheets`, and jump straight to Tab 2.
+  2. **P0-1 — 1-Click Auto-Map All Columns (`สร้างกรอบทุกคอลัมน์อัตโนมัติ`)** in Tab 2 using `detect_grid()`.
+  3. **P0-2 — 1-Click Batch Calculate All Sheets in Draw (`POST /api/draws/{draw_id}/calculate-all`)** in Tab 4.
+  4. **P0-3 — Rapid Tab 3 Keyboard Flow:** `Ctrl+D` to copy price from the row above + **"แผ่นถัดไปที่ยังไม่ตรวจ →"** button.
+
+---
+
+## 2026-12-31 — Session 1 (Workflow Upgrades Complete — `?v=16`)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Upgrades (Cache-Busted to `?v=16`):**
+  1. **Direct Windows WIA Scanner Integration (`scripts/scan_wia.ps1`, `backend/scanner.py`, `backend/app.py`):**
+     - Created PowerShell 5.1+ ASCII-safe `scripts/scan_wia.ps1` supporting `-ListDevices` (JSON array of `Device.Type -eq 1` WIA scanners) and `-OutputPath -Dpi -ColorMode -DeviceId` with per-property `try/catch` (`6146` Intent, `6147`/`6148` DPI), JPEG transfer (`{B96B3CAE-0728-11D3-9D7B-0000F81EF32E}`), and `WIA.ImageProcess` Convert filter fallback.
+     - Created `backend/scanner.py` with `ScannerUnavailableError`, `is_wia_supported()`, `list_wia_scanners()` (returns `[]` gracefully on non-Windows), and `scan_from_wia()`.
+     - Added FastAPI endpoints `GET /api/scanner/devices` and `POST /api/scanner/scan` (scans to temp file, imports via `import_image_file()`, applies optional `grand_total`, logs `CREATE` in `audit_logs`, returns decorated sheet `201`, maps `ScannerUnavailableError` to HTTP `503`).
+  2. **P0-2 — 1-Click Batch Calculate All Sheets in Draw (`backend/app.py`):**
+     - Added `POST /api/draws/{draw_id}/calculate-all` (`404` if draw missing). Processes all non-deleted sheets assigned to the draw, runs `calculate_sheet()` with winning numbers, `เลขอั้น`, and each sheet's rule set, appends immutable `calculation_records`, sets status `CALCULATED`, skips sheets with no non-blank entries (`skipped_count`), isolates per-sheet validation errors in `errors` without aborting the batch, logs `BATCH_CALCULATE` in `audit_logs`, and returns counts + `errors` + updated `db.get_draw_summary(draw_id)`.
+  3. **P0-1, P0-3 & Scanner UI (`frontend/index.html`, `frontend/styles.css`, `frontend/app.js`):**
+     - Bumped static asset URLs (`styles.css`, `canvas_zones.js`, `app.js`) to `?v=16`.
+     - **Tab 1:** Added primary button `#btn-scan-hardware` (**"สแกนจากเครื่องปริ้น (300 DPI)"**) next to **"สแกนโฟลเดอร์ Inbox"** with loading spinner, passing current `customer_name`/`draw_period_id`/`grand_total` to `POST /api/scanner/scan`, refreshing queue, and opening the scanned sheet straight in Tab 2.
+     - **Tab 2:** Added `#btn-auto-map-all` (**"สร้างกรอบทุกคอลัมน์ (1 คลิก)"**) next to Auto-Grid — auto-detects grid if needed, creates `GRID_SNAP` zones `C1..Cn` spanning `y_lines[1]..y_lines[-2]` (or `y_lines[0]..y_lines[-1]` when `< 4` lines) with exact `split_ratio`, `row_count_hint`, and active brush category.
+     - **Tab 3:** Added **`Ctrl+D`** shortcut on `verified_price` inputs (prevents bookmark dialog, copies previous non-blank row's price in the same zone, marks dirty, updates live checksums, advances focus to next row's price input) and **`#btn-next-unverified-sheet`** (**"แผ่นถัดไปที่ยังไม่ตรวจ →"**) prioritizing `OCR_DONE` → `VERIFIED` → `ZONED` → `NEW` (opening Tab 3 for `OCR_DONE`/`VERIFIED`, Tab 2 otherwise).
+     - **Tab 4:** Added `#btn-batch-calculate-draw` (next to **"บันทึกผลรางวัล"**) and `#btn-batch-calculate-summary` (inside `#draw-summary-card`) calling `POST /api/draws/{id}/calculate-all` with spinner, summary toast, and live refresh of summary card + sheets list.
+     - **CSS:** Added `.header-actions-wrap` and `.action-BATCH_CALCULATE` badge styling.
+  4. **Tests (`tests/test_api_and_image.py`):**
+     - Updated `test_frontend_static_assets_served` for `?v=16` and new button IDs (`btn-scan-hardware`, `btn-auto-map-all`, `btn-next-unverified-sheet`, `btn-batch-calculate-draw`).
+     - Added `test_scanner_endpoints_mocked_and_unavailable` (`GET /api/scanner/devices` + `POST /api/scanner/scan` `201` with `CREATE` audit log + `503` on `ScannerUnavailableError`).
+     - Added `test_batch_calculate_draw_all_sheets_and_audit_log` (404 check, calculates valid sheets, skips empty sheet, isolates bad-price sheet error, verifies summary & `BATCH_CALCULATE` audit log).
+- **Verification:** `scan_wia.ps1` ASCII-only check passed; `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**36 passed, 0 failed**, `4.64s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.

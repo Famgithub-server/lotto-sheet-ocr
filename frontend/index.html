@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ระบบอ่านโพยหวย &amp; คำนวณยอด (Lotto Sheet OCR)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=15">
+  <link rel="stylesheet" href="/static/styles.css?v=16">
 </head>
 <body>
   <!-- Top Navigation Bar -->
@@ -52,9 +52,14 @@
         <div class="card">
           <div class="card-header">
             <h2>อัปโหลดรูปแผ่นหวย</h2>
-            <button type="button" class="btn btn-secondary" id="btn-scan-inbox">
-              สแกนโฟลเดอร์ Inbox
-            </button>
+            <div class="inline-controls header-actions-wrap">
+              <button type="button" class="btn btn-primary" id="btn-scan-hardware" title="สั่งสแกนเอกสารจากเครื่องปริ้น/สแกนเนอร์ที่ต่อกับเครื่อง Desktop (300 DPI)">
+                สแกนจากเครื่องปริ้น (300 DPI)
+              </button>
+              <button type="button" class="btn btn-secondary" id="btn-scan-inbox">
+                สแกนโฟลเดอร์ Inbox
+              </button>
+            </div>
           </div>
 
           <form id="upload-form" class="upload-form">
@@ -217,6 +222,9 @@
             <button type="button" class="btn btn-cyan btn-sm" id="btn-detect-grid">
               ตรวจจับเส้นตาราง (Auto-Grid)
             </button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-auto-map-all" title="ตรวจจับตารางและสร้างกรอบทุกคู่คอลัมน์อัตโนมัติในคลิกเดียว">
+              สร้างกรอบทุกคอลัมน์ (1 คลิก)
+            </button>
             <select id="mapper-zoom" aria-label="ขนาดซูมภาพ" class="zoom-select">
               <option value="fit">พอดีจอ</option>
               <option value="1">100%</option>
@@ -345,12 +353,13 @@
         <div class="verify-actionbar">
           <div class="actionbar-left">
             <span id="verify-dirty-indicator" class="dirty-badge hidden">มีการแก้ไขที่ยังไม่บันทึก</span>
-            <span class="muted-text">คีย์ลัด: <code>Enter</code> ช่องถัดไป &bull; <code>F8</code> จุดผิดถัดไป</span>
+            <span class="muted-text">คีย์ลัด: <code>Enter</code> ช่องถัดไป &bull; <code>Ctrl+D</code> คัดลอกราคาแถวบน &bull; <code>F8</code> จุดผิดถัดไป</span>
           </div>
           <div class="actionbar-right">
             <button type="button" class="btn btn-secondary" id="btn-save-entries">บันทึกตัวเลข</button>
             <button type="button" class="btn btn-success" id="btn-verify-sheet">ยืนยันความถูกต้อง (Verify)</button>
             <button type="button" class="btn btn-primary" id="btn-calculate-sheet">คำนวณยอด &amp; ตรวจรางวัล</button>
+            <button type="button" class="btn btn-secondary" id="btn-next-unverified-sheet" title="เปิดแผ่นถัดไปที่ยังไม่คำนวณ">แผ่นถัดไปที่ยังไม่ตรวจ &rarr;</button>
           </div>
         </div>
 
@@ -539,6 +548,7 @@
               </div>
               <div class="form-actions">
                 <button type="submit" class="btn btn-success" id="btn-save-winning">บันทึกผลรางวัล</button>
+                <button type="button" class="btn btn-primary" id="btn-batch-calculate-draw" data-batch-calc-draw="1">คำนวณ &amp; ตรวจรางวัลทุกใบในงวดนี้</button>
               </div>
             </form>
           </div>
@@ -658,6 +668,7 @@
           <h2>สรุปยอดรวมทั้งงวด (<span id="draw-summary-title">ยังไม่เลือกงวด</span>)</h2>
           <div class="inline-controls draw-summary-actions">
             <span class="muted-text" id="draw-summary-counts">0 แผ่น</span>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-batch-calculate-summary" data-batch-calc-draw="1">คำนวณ &amp; ตรวจรางวัลทุกใบในงวดนี้</button>
             <a class="btn btn-success btn-sm disabled-link" id="btn-export-draw-xlsx" href="#" download aria-disabled="true">ดาวน์โหลด Excel ทั้งงวด (.xlsx)</a>
             <button type="button" class="btn btn-primary btn-sm" id="btn-copy-draw-line" disabled>คัดลอกสรุปส่ง LINE</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-draw-summary">รีเฟรชสรุป</button>
@@ -823,7 +834,7 @@
     </div>
   </div>
 
-  <script src="/static/canvas_zones.js?v=15"></script>
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/canvas_zones.js?v=16"></script>
+  <script src="/static/app.js?v=16"></script>
 </body>
 </html>

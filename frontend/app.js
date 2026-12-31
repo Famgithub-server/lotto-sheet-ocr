@@ -617,6 +617,48 @@
       }
     });
 
+    const scanHwBtn = $("btn-scan-hardware");
+    if (scanHwBtn) {
+      scanHwBtn.addEventListener("click", async () => {
+        const origHtml = scanHwBtn.innerHTML;
+        scanHwBtn.disabled = true;
+        scanHwBtn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>กำลังสแกนจากเครื่องปริ้น...</span>';
+
+        const cust = $("upload-customer").value.trim();
+        const drawIdRaw = $("upload-draw-id").value;
+        const gtRaw = $("upload-grand-total").value.trim();
+        const payload = {
+          customer_name: cust,
+          draw_period_id: drawIdRaw ? Number(drawIdRaw) : null,
+          grand_total: gtRaw !== "" ? parseInt(gtRaw, 10) : null,
+          dpi: 300,
+          color_mode: "Grayscale",
+        };
+        if (gtRaw !== "" && (Number.isNaN(payload.grand_total) || payload.grand_total < 0)) {
+          payload.grand_total = null;
+        }
+
+        try {
+          const created = await apiFetch("/api/scanner/scan", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          showToast(`สแกนแผ่นหวย #${created.id} สำเร็จ — กำลังเปิดหน้าลากโซน`, "ok", 4000);
+          $("upload-customer").value = "";
+          $("upload-grand-total").value = "";
+          await refreshSheets();
+          await openSheet(created.id, "mapper");
+        } catch (err) {
+          if (!err.isNetworkError) {
+            showToast(`สแกนจากเครื่องปริ้นไม่สำเร็จ: ${err.message}`, "err", 6500);
+          }
+        } finally {
+          scanHwBtn.disabled = false;
+          scanHwBtn.innerHTML = origHtml;
+        }
+      });
+    }
+
     $("btn-scan-inbox").addEventListener("click", async () => {
       const btn = $("btn-scan-inbox");
       btn.disabled = true;
@@ -889,6 +931,12 @@
 
     // Auto-Grid button
     $("btn-detect-grid").addEventListener("click", detectAndApplyGrid);
+
+    // P0-1: 1-Click Auto-Map All Columns
+    const autoMapBtn = $("btn-auto-map-all");
+    if (autoMapBtn) {
+      autoMapBtn.addEventListener("click", autoMapAllColumns);
+    }
 
     // Zoom control
     $("mapper-zoom").addEventListener("change", (e) => {
@@ -1205,7 +1253,7 @@
   }
 
   async function detectAndApplyGrid() {
-    if (!state.activeSheetId) return;
+    if (!state.activeSheetId) return null;
     const btn = $("btn-detect-grid");
     btn.disabled = true;
     btn.textContent = "กำลังตรวจจับ...";
@@ -1216,11 +1264,98 @@
       $("grid-status-text").textContent = `พบตาราง: ${pairCount} คู่คอลัมน์ • ${grid.row_count || 0} แถว`;
       setDrawMode("GRID_SNAP");
       showToast(`ตรวจจับเส้นตารางสำเร็จ (${pairCount} คู่คอลัมน์)`, "ok");
+      return grid;
     } catch (err) {
       showToast(`ตรวจจับเส้นตารางไม่สำเร็จ: ${err.message}`, "err");
+      return null;
     } finally {
       btn.disabled = false;
       btn.textContent = "ตรวจจับเส้นตาราง (Auto-Grid)";
+    }
+  }
+
+  async function autoMapAllColumns() {
+    if (!state.activeSheetId) {
+      showToast("กรุณาเลือกแผ่นหวยก่อนสร้างกรอบคอลัมน์", "warn");
+      return;
+    }
+    const btn = $("btn-auto-map-all");
+    const origHtml = btn ? btn.innerHTML : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>กำลังสร้างกรอบ...</span>';
+    }
+    try {
+      let grid = state.mapper && state.mapper.gridData;
+      if (!grid || !Array.isArray(grid.column_pairs) || !grid.column_pairs.length) {
+        grid = await detectAndApplyGrid();
+      }
+      const pairs = (grid && Array.isArray(grid.column_pairs)) ? grid.column_pairs : [];
+      if (!pairs.length) {
+        showToast("ไม่พบคู่คอลัมน์ในภาพตาราง กรุณาลากกรอบเองหรือตรวจภาพต้นฉบับ", "warn", 4800);
+        return;
+      }
+
+      if (state.activeZones.length > 0) {
+        const ok = confirm(`มีกรอบโซนอยู่แล้ว ${state.activeZones.length} โซน — ต้องการแทนที่ด้วยกรอบทุกคอลัมน์ (${pairs.length} คอลัมน์) หรือไม่?`);
+        if (!ok) return;
+      }
+
+      const yLines = Array.isArray(grid.y_lines)
+        ? grid.y_lines.map(Number).filter((v) => Number.isFinite(v)).sort((a, b) => a - b)
+        : [];
+      let topY = null;
+      let bottomY = null;
+      let rowCountHint = null;
+      if (yLines.length >= 4) {
+        topY = yLines[1];
+        bottomY = yLines[yLines.length - 2];
+        rowCountHint = Math.max(1, yLines.length - 3);
+      } else if (yLines.length >= 2) {
+        topY = yLines[0];
+        bottomY = yLines[yLines.length - 1];
+        rowCountHint = Math.max(1, yLines.length - 1);
+      }
+
+      const activeCategory = (state.mapper && state.mapper.activeCategory) || CATEGORY_ORDER[0];
+      const newZones = pairs.map((p, idx) => {
+        const zY = topY !== null ? topY : Number(p.y);
+        const zBottom = bottomY !== null ? bottomY : Number(p.y) + Number(p.h);
+        const zH = Math.max(0.01, Math.min(1 - zY, zBottom - zY));
+        const rawSplit = Number(p.split_ratio);
+        const splitRatio = Number.isFinite(rawSplit) && rawSplit > 0.05 && rawSplit < 0.95 ? rawSplit : 0.55;
+        return {
+          zone_order: idx,
+          label: `C${idx + 1}`,
+          category: activeCategory,
+          x: Number(Number(p.x).toFixed(5)),
+          y: Number(zY.toFixed(5)),
+          w: Number(Number(p.w).toFixed(5)),
+          h: Number(zH.toFixed(5)),
+          split_ratio: Number(splitRatio.toFixed(4)),
+          expected_subtotal: null,
+          row_count_hint: rowCountHint,
+          mode: "GRID_SNAP",
+        };
+      });
+
+      state.activeZones = newZones;
+      state.selectedZoneIndex = newZones.length ? 0 : -1;
+      setDrawMode("GRID_SNAP");
+      if (state.mapper) {
+        state.mapper.setZones(state.activeZones, state.selectedZoneIndex);
+      }
+      renderZonesList();
+      showToast(
+        `สร้างกรอบครบ ${newZones.length} คอลัมน์แล้ว — กดปรับประเภทหรือแบ่งครึ่งคอลัมน์ได้ทันที`,
+        "ok",
+        4800
+      );
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.innerHTML = origHtml;
+      }
     }
   }
 
@@ -2058,7 +2193,63 @@
     });
 
     // Enter moves focus to next input cell (or auto-adds a row when on the last price input of a zone!)
+    // Ctrl+D on a price input copies the previous non-blank row's price in the same zone and advances.
     $("verify-zones-container").addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === "d" || e.key === "D") && e.target.dataset.efield === "verified_price") {
+        e.preventDefault();
+        const tr = e.target.closest("tr");
+        const zoneId = tr ? Number(tr.dataset.zoneId) : null;
+        if (zoneId === null) return;
+        const zonePriceInputs = Array.from(
+          document.querySelectorAll(
+            `#verify-zones-container tr[data-zone-id="${zoneId}"]:not(.row-blank) input.verify-input[data-efield="verified_price"]:not(:disabled)`
+          )
+        );
+        const curIdx = zonePriceInputs.indexOf(e.target);
+        if (curIdx <= 0) {
+          showToast("ไม่มีราคาแถวก่อนหน้าในโซนนี้ให้คัดลอก", "info", 2200);
+          return;
+        }
+        let prevVal = "";
+        for (let i = curIdx - 1; i >= 0; i -= 1) {
+          const val = String(zonePriceInputs[i].value || "").trim();
+          if (val !== "") {
+            prevVal = val;
+            break;
+          }
+        }
+        if (prevVal === "") {
+          showToast("ไม่พบราคาแถวก่อนหน้าในโซนนี้ให้คัดลอก", "info", 2200);
+          return;
+        }
+        const eKey = e.target.dataset.ekey;
+        const entry = findEntryByKey(eKey);
+        if (entry) {
+          e.target.value = prevVal;
+          entry.verified_price = prevVal;
+          entry.is_verified = true;
+          state.entriesDirty = true;
+          state.dirtyEntryKeys.add(eKey);
+          updateZoneHeaderLive(zoneId);
+        }
+        if (curIdx + 1 < zonePriceInputs.length) {
+          zonePriceInputs[curIdx + 1].focus();
+          zonePriceInputs[curIdx + 1].select();
+        } else {
+          const allPrices = Array.from(
+            document.querySelectorAll(
+              '#verify-zones-container input.verify-input[data-efield="verified_price"]:not(:disabled)'
+            )
+          );
+          const allIdx = allPrices.indexOf(e.target);
+          if (allIdx >= 0 && allIdx + 1 < allPrices.length) {
+            allPrices[allIdx + 1].focus();
+            allPrices[allIdx + 1].select();
+          }
+        }
+        return;
+      }
+
       if (e.key === "Enter" && e.target.dataset.zsubtotalInput) {
         e.preventDefault();
         e.target.blur();
@@ -2420,6 +2611,53 @@
     });
 
     $("filter-winners-only").addEventListener("change", renderCalculationSection);
+
+    // P0-3: Open next unverified/uncalculated sheet
+    const nextUnverifiedBtn = $("btn-next-unverified-sheet");
+    if (nextUnverifiedBtn) {
+      nextUnverifiedBtn.addEventListener("click", async () => {
+        const origHtml = nextUnverifiedBtn.innerHTML;
+        nextUnverifiedBtn.disabled = true;
+        try {
+          if (state.entriesDirty && state.activeSheetId) {
+            try {
+              await saveDirtyEntries();
+            } catch (saveErr) {
+              showToast(`บันทึกการแก้ไขก่อนเปลี่ยนแผ่นไม่สำเร็จ: ${saveErr.message}`, "err", 4500);
+              return;
+            }
+          }
+          const allSheets = await apiFetch("/api/sheets");
+          state.sheets = allSheets;
+          renderSheetsTable();
+          renderCopySourceDropdown();
+
+          const priority = { OCR_DONE: 0, VERIFIED: 1, ZONED: 2, NEW: 3 };
+          const candidates = (allSheets || [])
+            .filter((s) => !s.deleted_at && s.id !== state.activeSheetId && s.status !== "CALCULATED")
+            .sort((a, b) => {
+              const pa = priority[a.status] !== undefined ? priority[a.status] : 9;
+              const pb = priority[b.status] !== undefined ? priority[b.status] : 9;
+              if (pa !== pb) return pa - pb;
+              return Number(a.id) - Number(b.id);
+            });
+
+          if (!candidates.length) {
+            showToast("ตรวจครบทุกแผ่นแล้ว! ไม่มีแผ่นถัดไปที่รอตรวจ", "ok", 3800);
+            return;
+          }
+          const next = candidates[0];
+          const targetTab = next.status === "OCR_DONE" || next.status === "VERIFIED" ? "verify" : "mapper";
+          await openSheet(next.id, targetTab);
+          showToast(`เปิดแผ่น #${next.id} (${next.customer_name || next.original_filename}) [${next.status}]`, "info", 3200);
+        } catch (err) {
+          showToast(`ไม่สามารถโหลดแผ่นถัดไปได้: ${err.message}`, "err");
+        } finally {
+          nextUnverifiedBtn.disabled = false;
+          nextUnverifiedBtn.innerHTML = origHtml;
+        }
+      });
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -2833,6 +3071,48 @@
     $("btn-refresh-draw-summary").addEventListener("click", () => {
       if (state.selectedDrawId) loadSelectedDrawDetail(state.selectedDrawId);
     });
+
+    // P0-2: 1-Click Batch Calculate All Sheets in Selected Draw
+    const batchCalcBtns = Array.from(document.querySelectorAll("[data-batch-calc-draw]"));
+    async function runBatchCalculateDraw() {
+      if (!state.selectedDrawId) {
+        showToast("กรุณาเลือกงวดหวยก่อนคำนวณทุกใบ", "warn");
+        return;
+      }
+      const savedHtml = batchCalcBtns.map((b) => b.innerHTML);
+      batchCalcBtns.forEach((b) => {
+        b.disabled = true;
+        b.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>กำลังคำนวณทุกใบ...</span>';
+      });
+      try {
+        const res = await apiFetch(`/api/draws/${state.selectedDrawId}/calculate-all`, {
+          method: "POST",
+        });
+        if (res && res.summary) {
+          renderDrawSummary(res.summary);
+        } else {
+          await loadSelectedDrawDetail(state.selectedDrawId);
+        }
+        await refreshSheets();
+        const errCnt = Array.isArray(res.errors) ? res.errors.length : 0;
+        const errSuffix = errCnt > 0 ? ` • พบข้อผิดพลาด ${errCnt} ใบ` : "";
+        showToast(
+          `คำนวณสำเร็จ ${res.calculated_count} ใบ (ข้าม ${res.skipped_count} ใบ)${errSuffix}`,
+          errCnt > 0 ? "warn" : "ok",
+          5500
+        );
+      } catch (err) {
+        if (!err.isNetworkError) {
+          showToast(`คำนวณทุกใบไม่สำเร็จ: ${err.message}`, "err", 6000);
+        }
+      } finally {
+        batchCalcBtns.forEach((b, i) => {
+          b.disabled = false;
+          b.innerHTML = savedHtml[i];
+        });
+      }
+    }
+    batchCalcBtns.forEach((b) => b.addEventListener("click", runBatchCalculateDraw));
 
     const copyLineBtn = $("btn-copy-draw-line");
     if (copyLineBtn) {

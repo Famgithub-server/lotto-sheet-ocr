@@ -12,6 +12,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
@@ -49,6 +50,12 @@ from .ocr_engine import (
     get_ollama_runtime_status,
     list_installed_ollama_models,
     list_ocr_engines,
+)
+from .scanner import (
+    ScannerUnavailableError,
+    is_wia_supported,
+    list_wia_scanners,
+    scan_from_wia,
 )
 
 
@@ -159,6 +166,15 @@ class CalculateSheetRequest(BaseModel):
     rule_set_id: int | None = None
     draw_period_id: int | None = None
     odd_split_mode: str | None = None
+
+
+class ScannerScanRequest(BaseModel):
+    customer_name: str = ""
+    draw_period_id: int | None = None
+    grand_total: int | None = None
+    dpi: int = Field(default=300, ge=75, le=1200)
+    color_mode: str = "Grayscale"
+    device_id: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -754,6 +770,69 @@ def create_app(
         return {"imported_count": len(imported), "sheets": [_decorate_sheet(s) for s in imported]}
 
     # ------------------------------------------------------------------
+    # Direct Hardware Scanner (Windows WIA)
+    # ------------------------------------------------------------------
+    @app.get("/api/scanner/devices")
+    def get_scanner_devices() -> dict[str, Any]:
+        supported = is_wia_supported()
+        devices = list_wia_scanners() if supported else []
+        return {"supported": supported, "devices": devices}
+
+    @app.post("/api/scanner/scan", status_code=201)
+    def scan_hardware_sheet(payload: ScannerScanRequest | None = None) -> dict[str, Any]:
+        req = payload or ScannerScanRequest()
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+        tmp_path = Path(tempfile.gettempdir()) / f"lotto_wia_scan_{stamp}.jpg"
+        try:
+            try:
+                scan_from_wia(
+                    tmp_path,
+                    dpi=req.dpi,
+                    color_mode=req.color_mode,
+                    device_id=req.device_id,
+                )
+            except ScannerUnavailableError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+            orig_filename = f"wia_scan_{stamp}.jpg"
+            sheet = import_image_file(
+                tmp_path,
+                db=db,
+                sheets_dir=config.SHEETS_DIR,
+                previews_dir=config.PREVIEWS_DIR,
+                original_filename=orig_filename,
+                customer_name=req.customer_name.strip(),
+                draw_period_id=req.draw_period_id,
+                remove_source=True,
+            )
+            if req.grand_total is not None:
+                updated = db.update_sheet(sheet["id"], grand_total=req.grand_total)
+                if updated:
+                    sheet = updated
+
+            db.add_audit_log(
+                "sheet",
+                sheet["id"],
+                "CREATE",
+                f"Scanned sheet #{sheet['id']} directly via WIA ({req.dpi} DPI, {req.color_mode})",
+                before=None,
+                after={
+                    "id": sheet["id"],
+                    "original_filename": sheet["original_filename"],
+                    "customer_name": sheet.get("customer_name") or "",
+                    "draw_period_id": sheet.get("draw_period_id"),
+                    "grand_total": sheet.get("grand_total"),
+                    "source": "wia_scanner",
+                    "dpi": req.dpi,
+                    "color_mode": req.color_mode,
+                },
+            )
+            return _decorate_sheet(sheet)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    # ------------------------------------------------------------------
     # Draw Periods & Restricted Numbers (เลขอั้น)
     # ------------------------------------------------------------------
     @app.get("/api/draws")
@@ -780,6 +859,101 @@ def create_app(
         if summary is None:
             raise HTTPException(status_code=404, detail="Draw period not found.")
         return summary
+
+    @app.post("/api/draws/{draw_id}/calculate-all")
+    def batch_calculate_draw(draw_id: int) -> dict[str, Any]:
+        draw = db.get_draw(draw_id)
+        if draw is None:
+            raise HTTPException(status_code=404, detail="Draw period not found.")
+
+        winning: WinningNumbers | None = None
+        if any(draw.get(k) for k in ("prize_1st_last3", "prize_1st_last2", "prize_bottom_2")):
+            winning = WinningNumbers(
+                prize_1st_last3=draw.get("prize_1st_last3"),
+                prize_1st_last2=draw.get("prize_1st_last2"),
+                prize_bottom_2=draw.get("prize_bottom_2"),
+            )
+        restricted_rules = [RestrictedRule.from_dict(r) for r in draw.get("restricted_numbers", [])]
+
+        draw_sheets = [
+            s
+            for s in db.list_sheets(include_deleted=False)
+            if s.get("draw_period_id") == draw_id
+        ]
+
+        calculated_count = 0
+        skipped_count = 0
+        errors: list[dict[str, Any]] = []
+
+        for sheet in draw_sheets:
+            sid = int(sheet["id"])
+            entries = db.list_entries(sid)
+            non_blank_entries = [e for e in entries if not e.get("is_blank")]
+            if not non_blank_entries:
+                skipped_count += 1
+                continue
+
+            try:
+                rule_set = _get_rules_for_sheet(db, sheet)
+                split_mode = str(rule_set["odd_split_mode"]).upper()
+                if split_mode not in VALID_ODD_SPLIT_MODES:
+                    raise ValueError(f"Invalid odd_split_mode: {split_mode}")
+
+                summary_obj = calculate_sheet(
+                    entries=non_blank_entries,
+                    rules_map=rule_set["rules"],
+                    winning=winning,
+                    restricted_numbers=restricted_rules,
+                    odd_split_mode=split_mode,
+                    rule_set_id=rule_set["id"],
+                    rule_set_meta={
+                        "id": rule_set["id"],
+                        "name": rule_set["name"],
+                        "version": rule_set["version"],
+                    },
+                )
+                db.append_calculation_records(
+                    sheet_id=sid,
+                    draw_period_id=draw_id,
+                    records=summary_obj.records,
+                )
+                db.update_sheet(sid, status="CALCULATED")
+                calculated_count += 1
+            except (ValueError, HTTPException) as exc:
+                err_msg = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+                errors.append(
+                    {
+                        "sheet_id": sid,
+                        "customer_name": sheet.get("customer_name") or "",
+                        "error": err_msg,
+                    }
+                )
+
+        draw_summary = db.get_draw_summary(draw_id)
+        db.add_audit_log(
+            "draw",
+            draw_id,
+            "BATCH_CALCULATE",
+            f"Batch calculated draw {draw['draw_date']}: calculated={calculated_count}, skipped={skipped_count}, errors={len(errors)}",
+            before=None,
+            after={
+                "draw_id": draw_id,
+                "draw_date": draw["draw_date"],
+                "calculated_count": calculated_count,
+                "skipped_count": skipped_count,
+                "error_count": len(errors),
+                "total_gross": draw_summary["total_gross"] if draw_summary else "0",
+                "total_payout": draw_summary["total_payout"] if draw_summary else "0",
+                "winning_records": draw_summary["winning_records"] if draw_summary else 0,
+            },
+        )
+        return {
+            "draw_id": draw_id,
+            "calculated_count": calculated_count,
+            "skipped_count": skipped_count,
+            "errors": errors,
+            "summary": draw_summary,
+        }
 
     @app.get("/api/draws/{draw_id}/export/xlsx")
     def export_draw_xlsx(draw_id: int) -> StreamingResponse:

@@ -259,9 +259,13 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css?v=15" in index_res.text
-        assert "/static/canvas_zones.js?v=15" in index_res.text
-        assert "/static/app.js?v=15" in index_res.text
+        assert "/static/styles.css?v=16" in index_res.text
+        assert "/static/canvas_zones.js?v=16" in index_res.text
+        assert "/static/app.js?v=16" in index_res.text
+        assert "btn-scan-hardware" in index_res.text
+        assert "btn-auto-map-all" in index_res.text
+        assert "btn-next-unverified-sheet" in index_res.text
+        assert "btn-batch-calculate-draw" in index_res.text
         assert "mapper-ollama-model-wrap" in index_res.text
         assert "mapper-ollama-model" in index_res.text
         assert "btn-export-draw-xlsx" in index_res.text
@@ -2479,3 +2483,209 @@ def test_hybrid_field_level_merge_and_digit_length_guard(
             ("72", 30),
             ("89", 20),
         ]
+
+
+def test_scanner_endpoints_mocked_and_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify GET /api/scanner/devices and POST /api/scanner/scan (201 success + 503 error)."""
+    from unittest.mock import patch
+
+    import backend.app as app_module
+    from backend.scanner import ScannerUnavailableError
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    sample_file = _create_synthetic_sheet(tmp_path / "wia_source.jpg", num_pairs=2, num_rows=4)
+
+    with TestClient(app) as client:
+        draw = client.post("/api/draws", json={"draw_date": "2026-07-01", "label": "July 1"}).json()
+        draw_id = draw["id"]
+
+        # 1. Devices endpoint (non-Windows gracefully returns supported=False, devices=[])
+        with (
+            patch.object(app_module, "is_wia_supported", return_value=False),
+            patch.object(app_module, "list_wia_scanners", return_value=[]),
+        ):
+            dev_res = client.get("/api/scanner/devices")
+            assert dev_res.status_code == 200
+            assert dev_res.json() == {"supported": False, "devices": []}
+
+        # Mocked Windows host returns connected devices list
+        with (
+            patch.object(app_module, "is_wia_supported", return_value=True),
+            patch.object(
+                app_module,
+                "list_wia_scanners",
+                return_value=[{"id": "wia-dev-1", "name": "Canon LiDE 300"}],
+            ),
+        ):
+            dev_res = client.get("/api/scanner/devices")
+            assert dev_res.status_code == 200
+            assert dev_res.json() == {
+                "supported": True,
+                "devices": [{"id": "wia-dev-1", "name": "Canon LiDE 300"}],
+            }
+
+        # 2. Successful scan writes a real image and imports sheet (201) + logs CREATE
+        def fake_scan(output_path: Path, dpi: int = 300, color_mode: str = "Grayscale", device_id=None) -> Path:
+            assert dpi == 300
+            assert color_mode == "Grayscale"
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(sample_file.read_bytes())
+            return output_path
+
+        with patch.object(app_module, "scan_from_wia", side_effect=fake_scan):
+            scan_res = client.post(
+                "/api/scanner/scan",
+                json={
+                    "customer_name": "Somchai",
+                    "draw_period_id": draw_id,
+                    "grand_total": 1500,
+                    "dpi": 300,
+                    "color_mode": "Grayscale",
+                },
+            )
+        assert scan_res.status_code == 201
+        sheet = scan_res.json()
+        assert sheet["customer_name"] == "Somchai"
+        assert sheet["draw_period_id"] == draw_id
+        assert sheet["grand_total"] == 1500
+        assert sheet["preview_url"] is not None
+        assert sheet["original_filename"].startswith("wia_scan_")
+
+        logs = client.get("/api/audit-logs?entity_type=sheet").json()
+        assert any(
+            l["action"] == "CREATE" and l["entity_id"] == sheet["id"]
+            for l in logs
+        )
+
+        # 3. ScannerUnavailableError maps cleanly to HTTP 503
+        with patch.object(
+            app_module,
+            "scan_from_wia",
+            side_effect=ScannerUnavailableError("No scanner connected"),
+        ):
+            err_res = client.post("/api/scanner/scan", json={"dpi": 300})
+            assert err_res.status_code == 503
+            assert "No scanner connected" in err_res.json()["detail"]
+
+
+def test_batch_calculate_draw_all_sheets_and_audit_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /api/draws/{id}/calculate-all calculates valid sheets, skips empty, isolates errors."""
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    sample_file = _create_synthetic_sheet(tmp_path / "batch_sheet.png", num_pairs=2, num_rows=4)
+
+    with TestClient(app) as client:
+        # 404 for unknown draw
+        assert client.post("/api/draws/9999/calculate-all").status_code == 404
+
+        draw = client.post("/api/draws", json={"draw_date": "2026-08-01", "label": "Aug 1"}).json()
+        draw_id = draw["id"]
+        client.put(
+            f"/api/draws/{draw_id}/winning",
+            json={"prize_1st_last3": "123", "prize_bottom_2": "88"},
+        )
+
+        # Helper to upload + add zone + OCR mock
+        def make_sheet(customer: str, *, with_entries: bool = True) -> dict:
+            with sample_file.open("rb") as fh:
+                s = client.post(
+                    "/api/sheets/upload",
+                    files={"file": (f"{customer}.png", fh, "image/png")},
+                    data={"customer_name": customer, "draw_period_id": str(draw_id)},
+                ).json()
+            if with_entries:
+                p0 = client.get(f"/api/sheets/{s['id']}/grid").json()["column_pairs"][0]
+                client.post(
+                    f"/api/sheets/{s['id']}/zones",
+                    json={
+                        "zones": [
+                            {
+                                "label": "C1",
+                                "category": "ท้ายที่ 1",
+                                "x": p0["x"],
+                                "y": p0["y"],
+                                "w": p0["w"],
+                                "h": p0["h"],
+                                "split_ratio": p0["split_ratio"],
+                                "mode": "GRID_SNAP",
+                            }
+                        ]
+                    },
+                )
+                ocr = client.post(
+                    f"/api/sheets/{s['id']}/ocr",
+                    json={"engine": "mock", "skip_blank": True},
+                ).json()
+                s["entries"] = ocr["entries"]
+            return s
+
+        s_win = make_sheet("WinnerAnn", with_entries=True)  # 2x 123 @ 100 -> wins 2 * 50,000 = 100,000
+        s_lose = make_sheet("LoserBob", with_entries=True)
+        # Update LoserBob entries to non-winning 456
+        client.put(
+            f"/api/sheets/{s_lose['id']}/entries",
+            json={
+                "entries": [
+                    {"id": e["id"], "verified_number": "456", "verified_price": 100}
+                    for e in s_lose["entries"]
+                ]
+            },
+        )
+        s_empty = make_sheet("EmptyNoEntries", with_entries=False)  # skipped
+        s_bad = make_sheet("BadPrice", with_entries=True)
+        # Set invalid price on first entry -> should report error without aborting batch
+        client.put(
+            f"/api/sheets/{s_bad['id']}/entries",
+            json={"entries": [{"id": s_bad["entries"][0]["id"], "verified_number": "123", "verified_price": 0}]},
+        )
+
+        batch_res = client.post(f"/api/draws/{draw_id}/calculate-all")
+        assert batch_res.status_code == 200
+        data = batch_res.json()
+        assert data["draw_id"] == draw_id
+        assert data["calculated_count"] == 2
+        assert data["skipped_count"] == 1
+        assert len(data["errors"]) == 1
+        assert data["errors"][0]["sheet_id"] == s_bad["id"]
+
+        summary = data["summary"]
+        assert summary["sheet_count"] == 4
+        assert summary["calculated_sheet_count"] == 2
+        assert summary["total_gross"] == "400"
+        assert summary["total_payout"] == "100000"
+        assert summary["winning_records"] == 2
+
+        # Calculated sheets transitioned to CALCULATED; empty sheet stays NEW
+        assert client.get(f"/api/sheets/{s_win['id']}").json()["sheet"]["status"] == "CALCULATED"
+        assert client.get(f"/api/sheets/{s_lose['id']}").json()["sheet"]["status"] == "CALCULATED"
+        assert client.get(f"/api/sheets/{s_empty['id']}").json()["sheet"]["status"] == "NEW"
+
+        # BATCH_CALCULATE audit log recorded
+        draw_logs = client.get("/api/audit-logs?entity_type=draw").json()
+        batch_log = next(
+            (l for l in draw_logs if l["action"] == "BATCH_CALCULATE" and l["entity_id"] == draw_id),
+            None,
+        )
+        assert batch_log is not None
+        assert batch_log["after"]["calculated_count"] == 2
+        assert batch_log["after"]["skipped_count"] == 1
+        assert batch_log["after"]["error_count"] == 1
