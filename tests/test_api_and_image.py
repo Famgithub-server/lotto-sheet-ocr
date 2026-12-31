@@ -259,9 +259,9 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css?v=9" in index_res.text
-        assert "/static/canvas_zones.js?v=9" in index_res.text
-        assert "/static/app.js?v=9" in index_res.text
+        assert "/static/styles.css?v=10" in index_res.text
+        assert "/static/canvas_zones.js?v=10" in index_res.text
+        assert "/static/app.js?v=10" in index_res.text
         assert "calc-loading-card" in index_res.text
         assert "calc-step-1" in index_res.text
         assert "calc-step-4" in index_res.text
@@ -277,7 +277,13 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         assert "crop-zoom-modal" in index_res.text
         assert "ระบบอ่านโพยหวย" in index_res.text
 
-        assert "data-apply-hint-number" in client.get("/static/app.js").text
+        app_js = client.get("/static/app.js").text
+        assert "data-apply-hint-number" in app_js
+        assert "RapidOCR (แนะนำ — เร็วสุด ~2–5 วิ/แผ่น)" in app_js
+        assert "Hybrid: RapidOCR + Ollama (ช้าบนการ์ดจอ 4GB)" in app_js
+        assert "Ollama qwen2.5vl:3b (ช้าบนการ์ดจอ 4GB — แนะนำใช้เฉพาะอ่านซ้ำ 1 โซน)" in app_js
+        assert "mock (โหมดทดสอบ)" in app_js
+        assert 'engines.find((e) => e.name === "rapidocr" && e.available)' in app_js
         assert ".hint-pill-btn" in client.get("/static/styles.css").text
         for asset_path, expected_type in (
             ("/static/styles.css", "text/css"),
@@ -1610,7 +1616,7 @@ def test_hybrid_mode_uses_at_most_one_strip_per_zone_and_cancel_ocr(
 def test_rapidocr_tight_ink_fallback_and_resilient_hybrid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify RapidOCR rec-only fallback (48px tight-ink crop), 120s timeout, and resilient Hybrid."""
+    """Verify RapidOCR rec-only fallback (48px tight-ink crop), 45s timeout, and resilient Hybrid."""
     from decimal import Decimal
     from unittest.mock import patch
 
@@ -1620,7 +1626,7 @@ def test_rapidocr_tight_ink_fallback_and_resilient_hybrid(
         RapidOCREngine,
     )
 
-    assert config.OLLAMA_TIMEOUT_SECONDS >= 120.0
+    assert config.OLLAMA_TIMEOUT_SECONDS == 45.0
 
     # 1. Create a synthetic cell image with dark handwritten-like ink inside white margin
     cell = np.full((60, 120, 3), 255, dtype=np.uint8)
@@ -1759,27 +1765,30 @@ def test_rapidocr_tight_ink_fallback_and_resilient_hybrid(
             },
         )
 
+        def fake_rapid_pair(num_path, _price_path, expected_digits=None):
+            del expected_digits
+            if "_r000_" in str(num_path):
+                return (
+                    OCRResult("123", "123", Decimal("0.92")),
+                    OCRResult("100", "100", Decimal("0.95")),
+                )
+            return (
+                OCRResult("45", "45", Decimal("0.55")),  # triggers Ollama fallback
+                OCRResult("100", "100", Decimal("0.90")),
+            )
+
         with (
             patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
             patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
             patch.object(
                 RapidOCREngine,
                 "recognize_zone_pair",
-                side_effect=[
-                    (
-                        OCRResult("123", "123", Decimal("0.92")),
-                        OCRResult("100", "100", Decimal("0.95")),
-                    ),
-                    (
-                        OCRResult("45", "45", Decimal("0.55")),  # triggers Ollama fallback
-                        OCRResult("100", "100", Decimal("0.90")),
-                    ),
-                ],
+                side_effect=fake_rapid_pair,
             ),
             patch.object(
                 OllamaVLMEngine,
                 "recognize_zone_strip",
-                side_effect=RuntimeError("Ollama timed out after 120s"),
+                side_effect=RuntimeError("Ollama timed out after 45s"),
             ),
         ):
             res_h = client.post(f"/api/sheets/{sid}/ocr", json={"engine": "hybrid", "skip_blank": True})
@@ -1794,4 +1803,111 @@ def test_rapidocr_tight_ink_fallback_and_resilient_hybrid(
         assert data_h["entries"][1]["verified_price"] == 100
         raw_ocr = data_h["sheet"]["raw_ocr"]
         assert isinstance(raw_ocr, dict)
-        assert "Ollama timed out after 120s" in raw_ocr["zones"][0]["ollama_fallback_error"]
+        assert "Ollama timed out after 45s" in raw_ocr["zones"][0]["ollama_fallback_error"]
+
+
+def test_rapidocr_thread_safe_load_and_parallel_row_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify RapidOCREngine._ensure_loaded() locks cleanly and parallel OCR preserves row order."""
+    import sys
+    import threading
+    import time
+    import types
+    from concurrent.futures import ThreadPoolExecutor
+    from decimal import Decimal
+    from unittest.mock import patch
+
+    from backend.ocr_engine import OCRResult, RapidOCREngine
+
+    # 1. Thread-safe single initialization under contention
+    init_calls = 0
+    init_lock = threading.Lock()
+
+    class FakeRapidOCR:
+        def __init__(self, use_cls: bool = False) -> None:
+            nonlocal init_calls
+            time.sleep(0.05)
+            with init_lock:
+                init_calls += 1
+            self.use_cls = use_cls
+
+    fake_mod = types.SimpleNamespace(RapidOCR=FakeRapidOCR)
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", fake_mod)
+
+    eng = RapidOCREngine()
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        loaded = list(pool.map(lambda _: eng._ensure_loaded(), range(6)))
+
+    assert init_calls == 1
+    assert all(obj is loaded[0] for obj in loaded)
+    assert loaded[0].use_cls is False
+
+    # 2. Parallel rapidocr execution preserves exact row order and logs elapsed time per zone
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    sample_file = _create_synthetic_sheet(tmp_path / "parallel_sheet.png", num_pairs=1, num_rows=4)
+
+    with TestClient(app) as client:
+        with sample_file.open("rb") as fh:
+            s = client.post(
+                "/api/sheets/upload",
+                files={"file": ("parallel_sheet.png", fh, "image/png")},
+                data={"customer_name": "ParallelTest"},
+            ).json()
+        sid = s["id"]
+        p0 = client.get(f"/api/sheets/{sid}/grid").json()["column_pairs"][0]
+        client.post(
+            f"/api/sheets/{sid}/zones",
+            json={
+                "zones": [
+                    {
+                        "label": "Col1",
+                        "category": "ท้ายที่ 1",
+                        "x": p0["x"],
+                        "y": p0["y"],
+                        "w": p0["w"],
+                        "h": p0["h"],
+                        "split_ratio": p0["split_ratio"],
+                    }
+                ]
+            },
+        )
+
+        # Force row 0 to finish slower than rows 1-3 to prove row order is preserved
+        def fake_pair_with_out_of_order_finish(num_path, _price_path, expected_digits=None):
+            del expected_digits
+            name = Path(num_path).name
+            row_idx = int(name.split("_r")[1].split("_")[0])
+            time.sleep(0.06 if row_idx == 0 else 0.005)
+            return (
+                OCRResult(f"{100 + row_idx}", f"{100 + row_idx}", Decimal("0.95")),
+                OCRResult(f"{(row_idx + 1) * 10}", f"{(row_idx + 1) * 10}", Decimal("0.95")),
+            )
+
+        with (
+            patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
+            patch.object(
+                RapidOCREngine,
+                "recognize_zone_pair",
+                side_effect=fake_pair_with_out_of_order_finish,
+            ),
+        ):
+            res = client.post(f"/api/sheets/{sid}/ocr", json={"engine": "rapidocr", "skip_blank": False})
+
+        assert res.status_code == 200
+        entries = res.json()["entries"]
+        assert [e["row_index"] for e in entries] == [0, 1, 2, 3]
+        assert [e["verified_number"] for e in entries] == ["100", "101", "102", "103"]
+        assert [e["verified_price"] for e in entries] == [10, 20, 30, 40]
+
+        captured = capsys.readouterr().out
+        assert f"[OCR] Sheet #{sid} Zone 1 (4 rows) via rapidocr:" in captured
+        assert "s" in captured

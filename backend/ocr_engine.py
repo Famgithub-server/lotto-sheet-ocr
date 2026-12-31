@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from decimal import Decimal
@@ -302,30 +303,36 @@ class RapidOCREngine(OCREngine):
     def __init__(self) -> None:
         self._engine: Any = None
         self._init_error: str | None = None
+        self._lock = threading.Lock()
 
     def _ensure_loaded(self) -> Any:
         if self._engine is not None:
             return self._engine
         if self._init_error is not None:
             raise OCREngineUnavailableError(self._init_error)
-        try:
-            from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
-        except ImportError:
-            self._init_error = (
-                "rapidocr-onnxruntime is not installed. "
-                "Install it with: pip install rapidocr-onnxruntime "
-                "(or switch OCR engine to 'ollama' or 'mock')."
-            )
-            raise OCREngineUnavailableError(self._init_error) from None
-        try:
+        with self._lock:
+            if self._engine is not None:
+                return self._engine
+            if self._init_error is not None:
+                raise OCREngineUnavailableError(self._init_error)
             try:
-                self._engine = RapidOCR(use_cls=False)
-            except (TypeError, ValueError):
-                self._engine = RapidOCR()
-        except Exception as exc:  # pragma: no cover - runtime hardware specific
-            self._init_error = f"Failed to initialize RapidOCR ONNX runtime: {exc}"
-            raise OCREngineUnavailableError(self._init_error) from exc
-        return self._engine
+                from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
+            except ImportError:
+                self._init_error = (
+                    "rapidocr-onnxruntime is not installed. "
+                    "Install it with: pip install rapidocr-onnxruntime "
+                    "(or switch OCR engine to 'ollama' or 'mock')."
+                )
+                raise OCREngineUnavailableError(self._init_error) from None
+            try:
+                try:
+                    self._engine = RapidOCR(use_cls=False)
+                except (TypeError, ValueError):
+                    self._engine = RapidOCR()
+            except Exception as exc:  # pragma: no cover - runtime hardware specific
+                self._init_error = f"Failed to initialize RapidOCR ONNX runtime: {exc}"
+                raise OCREngineUnavailableError(self._init_error) from exc
+            return self._engine
 
     def is_available(self) -> tuple[bool, str]:
         try:

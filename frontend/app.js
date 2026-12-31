@@ -65,10 +65,10 @@
   };
 
   const OCR_ENGINE_LABELS = {
-    rapidocr: "RapidOCR (เร็วมาก ~2 วิ/แผ่น)",
-    hybrid: "Hybrid: RapidOCR + Ollama (เร็ว+แม่น ~5–12 วิ/แผ่น)",
-    ollama: "Ollama qwen2.5vl:3b โหมดแถบคอลัมน์ (~15–25 วิ/แผ่น)",
-    mock: "mock (ทดสอบ)",
+    rapidocr: "RapidOCR (แนะนำ — เร็วสุด ~2–5 วิ/แผ่น)",
+    hybrid: "Hybrid: RapidOCR + Ollama (ช้าบนการ์ดจอ 4GB)",
+    ollama: "Ollama qwen2.5vl:3b (ช้าบนการ์ดจอ 4GB — แนะนำใช้เฉพาะอ่านซ้ำ 1 โซน)",
+    mock: "mock (โหมดทดสอบ)",
   };
 
   // -------------------------------------------------------------------------
@@ -321,7 +321,8 @@
 
       // Populate OCR engine dropdown in Tab 2 with clear Thai speed/accuracy hints
       const sel = $("mapper-ocr-engine");
-      const preferred = info.default_ocr_engine || "rapidocr";
+      const rapidObj = engines.find((e) => e.name === "rapidocr" && e.available);
+      const preferred = rapidObj ? "rapidocr" : (info.default_ocr_engine || "rapidocr");
       sel.innerHTML = engines
         .map((e) => {
           const baseLabel = OCR_ENGINE_LABELS[e.name] || e.name;

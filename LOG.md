@@ -470,3 +470,37 @@
      - Updated `test_rapidocr_tight_ink_fallback_and_resilient_hybrid` to verify the rec-only-first single-call fast path (`48px`, `use_det=False, use_cls=False, use_rec=True`), plus `det+rec` (`use_cls=False`) fallback on wrong digit length, exception, low confidence (`< 0.70`), empty read, `"0"` price (`M0o -> 100`), and no-kwargs callable compatibility.
 - **Verification:** `.venv/bin/pytest -v` passed (**29 passed, 0 failed**, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.
+
+---
+
+## 2026-12-31 — Session 1 (Multi-Core RapidOCR Speedup & Realistic 4GB VRAM Architecture)
+
+- **Active Model:** Gemini Neon (Medium) *(Performance Audit)*
+- **Root Cause from User's Task Manager (`CPU 28%`, `GPU 0%`, `299.7s` elapsed):**
+  - On Windows with a 4 GB GTX 1650 (~3 GB free VRAM), `qwen2.5vl:3b` splits ~50/50 across GPU (`1525 MB`) and RAM (`1499 MB`), causing severe PCIe/CPU vision-encoding stalls (~120–150s per zone — slower than typing by hand).
+- **Solution Delegated to `Gemini Helium (High)`:**
+  1. Make `rapidocr` the default fast engine and run cell recognition across multiple CPU threads (`ThreadPoolExecutor`) so all 6 cores of the i5-9th Gen finish a full 9-column sheet in **~2–5 seconds** (10x–15x faster than manual entry).
+  2. Cap `OLLAMA_TIMEOUT_SECONDS` at `45s` (never hang for 5–10 minutes!) and clearly label `ollama`/`hybrid` in the UI dropdown as slower on 4 GB VRAM GPUs (best used only via single-zone Re-OCR if needed).
+
+---
+
+## 2026-12-31 — Session 1 (Parallel RapidOCR, 45s Ollama Timeout & Honest UI Defaults Complete)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Changes:**
+  1. **Multi-Core Parallel `RapidOCR` & Zone Timing Logs (`backend/ocr_engine.py`, `backend/app.py`):**
+     - Added `self._lock = threading.Lock()` with double-checked locking inside `RapidOCREngine._ensure_loaded()` so concurrent worker threads initialize `RapidOCR(use_cls=False)` safely and exactly once.
+     - Added `_run_rapid_rows_parallel()` in `backend/app.py` using `concurrent.futures.ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2))` with `executor.map()` (preserving exact row order and supporting `cancel_check` / `on_row_done`), wired into both the `rapidocr` branch and the RapidOCR stage of `hybrid` inside `_execute_sheet_ocr()`.
+     - Added per-zone elapsed-time console logging in `_execute_sheet_ocr()`: `[OCR] Sheet #<id> Zone <n> (<rows> rows) via <engine>: <elapsed:.2f}s`.
+  2. **45s Ollama Timeout Cap (`backend/config.py`):**
+     - Reduced default `OLLAMA_TIMEOUT_SECONDS` from `120` to `45` so `hybrid` falls back cleanly to `RapidOCR` results within 45s instead of hanging on 4 GB VRAM CPU/RAM splits.
+  3. **Default `rapidocr` & Honest 4GB GPU Labels (`frontend/index.html`, `frontend/app.js` — Cache-Busted to `?v=10`):**
+     - Updated `OCR_ENGINE_LABELS` in `frontend/app.js` with honest GTX 1650 4 GB speed labels (`RapidOCR (แนะนำ — เร็วสุด ~2–5 วิ/แผ่น)`, `Hybrid: RapidOCR + Ollama (ช้าบนการ์ดจอ 4GB)`, `Ollama qwen2.5vl:3b (ช้าบนการ์ดจอ 4GB — แนะนำใช้เฉพาะอ่านซ้ำ 1 โซน)`, `mock (โหมดทดสอบ)`).
+     - Defaulted `#mapper-ocr-engine` selection to `rapidocr` whenever `rapidocr` is available.
+     - Bumped asset cache-busting query strings (`styles.css`, `canvas_zones.js`, `app.js`) in `frontend/index.html` to `?v=10`.
+  4. **Tests (`tests/test_api_and_image.py`):**
+     - Updated `test_frontend_static_assets_served` for `?v=10`, honest labels, and `rapidocr`-first default selection.
+     - Updated `test_rapidocr_tight_ink_fallback_and_resilient_hybrid` for the `45s` timeout default and deterministic crop-path-keyed `fake_rapid_pair` mocking (eliminating thread-ordering flakiness).
+     - Added `test_rapidocr_thread_safe_load_and_parallel_row_order` verifying single-init locking under 6-thread contention, exact row-order preservation when row 0 finishes slower than rows 1–3, and `[OCR] Sheet #... Zone 1 (4 rows) via rapidocr:` console output.
+- **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**30 passed, 0 failed**, `3.09s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.

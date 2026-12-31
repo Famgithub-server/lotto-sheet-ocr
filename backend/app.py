@@ -5,10 +5,12 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
@@ -247,6 +249,52 @@ def _build_entry_and_raw(
     return entry_dict, raw_row
 
 
+def _run_rapid_rows_parallel(
+    rapid_engine: Any,
+    sliced_rows: list[dict[str, Any]],
+    *,
+    expected_digits: int | None = None,
+    on_row_done: Callable[[int], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> list[tuple[OCRResult, OCRResult]]:
+    """Run RapidOCR ``recognize_zone_pair`` across a bounded CPU thread pool preserving row order."""
+    if not sliced_rows:
+        return []
+    max_workers = min(4, os.cpu_count() or 2)
+    if max_workers <= 1 or len(sliced_rows) <= 1:
+        seq_results: list[tuple[OCRResult, OCRResult]] = []
+        for row in sliced_rows:
+            if cancel_check is not None and cancel_check():
+                raise _OCRCancelledError()
+            seq_results.append(
+                rapid_engine.recognize_zone_pair(
+                    row["number_crop_path"],
+                    row["price_crop_path"],
+                    expected_digits=expected_digits,
+                )
+            )
+            if on_row_done is not None:
+                on_row_done(1)
+        return seq_results
+
+    def _worker(row: dict[str, Any]) -> tuple[OCRResult, OCRResult]:
+        return rapid_engine.recognize_zone_pair(
+            row["number_crop_path"],
+            row["price_crop_path"],
+            expected_digits=expected_digits,
+        )
+
+    results: list[tuple[OCRResult, OCRResult]] = []
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        for pair in executor.map(_worker, sliced_rows):
+            if cancel_check is not None and cancel_check():
+                raise _OCRCancelledError()
+            results.append(pair)
+            if on_row_done is not None:
+                on_row_done(1)
+    return results
+
+
 def _execute_sheet_ocr(
     db: Database,
     sheet_id: int,
@@ -323,6 +371,7 @@ def _execute_sheet_ocr(
             if progress_cb is not None:
                 progress_cb(z_idx, total_zones, z_label, done_rows, total_rows)
 
+            zone_t0 = time.perf_counter()
             if engine.name == "ollama" and sliced_rows:
                 # 10x-15x faster: one compact zone-strip VLM call per column pair
                 strip_path = config.CROPS_DIR / f"sheet_{sheet_id}" / f"zone_{z['id']}_strip.jpg"
@@ -353,16 +402,13 @@ def _execute_sheet_ocr(
                     zone_raw_rows.append(raw_row)
                     done_rows += 1
             elif engine.name == "hybrid" and isinstance(engine, HybridLocalOCREngine) and sliced_rows:
-                # Step 1: Fast RapidOCR pass on all rows in the zone (< 0.3s)
-                rapid_pairs: list[tuple[OCRResult, OCRResult]] = []
-                for row in sliced_rows:
-                    rapid_pairs.append(
-                        engine.rapid.recognize_zone_pair(
-                            row["number_crop_path"],
-                            row["price_crop_path"],
-                            expected_digits=expected_digits,
-                        )
-                    )
+                # Step 1: Fast parallel RapidOCR pass across CPU cores preserving exact row order
+                rapid_pairs = _run_rapid_rows_parallel(
+                    engine.rapid,
+                    sliced_rows,
+                    expected_digits=expected_digits,
+                    cancel_check=cancel_check,
+                )
 
                 # Step 2: Identify uncertain row indices requiring VLM fallback
                 uncertain_indices: set[int] = {
@@ -410,6 +456,24 @@ def _execute_sheet_ocr(
                     new_entries.append(entry_dict)
                     zone_raw_rows.append(raw_row)
                     done_rows += 1
+            elif engine.name == "rapidocr" and sliced_rows:
+                def _on_row_done(n: int) -> None:
+                    nonlocal done_rows
+                    done_rows += n
+                    if progress_cb is not None and (done_rows % 5 == 0 or done_rows == total_rows):
+                        progress_cb(z_idx, total_zones, z_label, done_rows, total_rows)
+
+                rapid_pairs = _run_rapid_rows_parallel(
+                    engine,
+                    sliced_rows,
+                    expected_digits=expected_digits,
+                    on_row_done=_on_row_done,
+                    cancel_check=cancel_check,
+                )
+                for row, (num_res, price_res) in zip(sliced_rows, rapid_pairs):
+                    entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
+                    new_entries.append(entry_dict)
+                    zone_raw_rows.append(raw_row)
             else:
                 for row in sliced_rows:
                     num_res, price_res = engine.recognize_zone_pair(
@@ -423,6 +487,14 @@ def _execute_sheet_ocr(
                     done_rows += 1
                     if progress_cb is not None and (done_rows % 5 == 0 or done_rows == total_rows):
                         progress_cb(z_idx, total_zones, z_label, done_rows, total_rows)
+
+            zone_elapsed = time.perf_counter() - zone_t0
+            zone_num = int(z["zone_order"]) + 1 if z.get("zone_order") is not None else z_idx + 1
+            print(
+                f"[OCR] Sheet #{sheet_id} Zone {zone_num} ({len(sliced_rows)} rows) "
+                f"via {engine.name}: {zone_elapsed:.2f}s",
+                flush=True,
+            )
 
             zone_log_entry: dict[str, Any] = {
                 "zone_id": z["id"],
