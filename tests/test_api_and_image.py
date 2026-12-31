@@ -259,9 +259,9 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css" in index_res.text
-        assert "/static/canvas_zones.js" in index_res.text
-        assert "/static/app.js" in index_res.text
+        assert "/static/styles.css?v=3" in index_res.text
+        assert "/static/canvas_zones.js?v=3" in index_res.text
+        assert "/static/app.js?v=3" in index_res.text
         assert "ระบบอ่านโพยหวย" in index_res.text
 
         for asset_path, expected_type in (
@@ -552,6 +552,8 @@ def test_init_db_migrates_legacy_calculation_records_fk(tmp_path: Path) -> None:
     with db.connect() as conn:
         fks = conn.execute("PRAGMA foreign_key_list(calculation_records)").fetchall()
         assert not any(str(row["table"]).lower() == "sheet_entries" for row in fks)
+        assert not any(str(row["table"]).lower() == "draw_periods" for row in fks)
+        assert not any(str(row["table"]).lower() == "rule_sets" for row in fks)
         assert any(str(row["table"]).lower() == "sheets" for row in fks)
 
         idx = conn.execute("PRAGMA index_list(calculation_records)").fetchall()
@@ -580,3 +582,227 @@ def test_init_db_migrates_legacy_calculation_records_fk(tmp_path: Path) -> None:
     with pytest.raises(sqlite3.IntegrityError, match="immutable"):
         with db.connect() as conn:
             conn.execute("DELETE FROM calculation_records")
+
+
+def test_soft_delete_restore_entry_draw_delete_and_audit_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Soft-delete/restore sheets, delete entries & draws, and verify immutable audit_logs."""
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    sample_file = _create_synthetic_sheet(tmp_path / "audit_sheet.png", num_pairs=2, num_rows=4)
+
+    with TestClient(app) as client:
+        # Setup draw, winning numbers, rule update, upload, zones, OCR, verify, calculate
+        draw = client.post("/api/draws", json={"draw_date": "2026-06-01", "label": "June 1"}).json()
+        draw_id = draw["id"]
+        assert client.put(
+            f"/api/draws/{draw_id}/winning",
+            json={"prize_1st_last3": "123", "prize_bottom_2": "45"},
+        ).status_code == 200
+        client.post(
+            f"/api/draws/{draw_id}/restricted",
+            json={"category": "ท้ายที่ 1", "number": "999", "payout_factor": "0.5", "note": "Half"},
+        )
+
+        rules = client.get("/api/rules").json()
+        rule_id = rules[0]["id"]
+        assert client.put(
+            f"/api/rules/{rule_id}",
+            json={"name": "Standard Thai Lottery Edited", "odd_split_mode": "DECIMAL"},
+        ).status_code == 200
+
+        with sample_file.open("rb") as fh:
+            sheet = client.post(
+                "/api/sheets/upload",
+                files={"file": ("audit_sheet.png", fh, "image/png")},
+                data={"customer_name": "Somchai", "draw_period_id": str(draw_id), "grand_total": "200"},
+            ).json()
+        sheet_id = sheet["id"]
+
+        # Patch sheet metadata
+        assert client.patch(
+            f"/api/sheets/{sheet_id}",
+            json={"customer_name": "Somchai Updated"},
+        ).status_code == 200
+
+        p0 = client.get(f"/api/sheets/{sheet_id}/grid").json()["column_pairs"][0]
+        assert client.post(
+            f"/api/sheets/{sheet_id}/zones",
+            json={
+                "zones": [
+                    {
+                        "label": "Z1",
+                        "category": "ท้ายที่ 1",
+                        "x": p0["x"],
+                        "y": p0["y"],
+                        "w": p0["w"],
+                        "h": p0["h"],
+                        "split_ratio": p0["split_ratio"],
+                        "expected_subtotal": 200,
+                        "mode": "GRID_SNAP",
+                    }
+                ]
+            },
+        ).status_code == 200
+
+        ocr_res = client.post(f"/api/sheets/{sheet_id}/ocr", json={"engine": "mock", "skip_blank": True})
+        assert ocr_res.status_code == 200
+        entries = ocr_res.json()["entries"]
+        assert len(entries) == 2
+
+        # Update first entry
+        assert client.put(
+            f"/api/sheets/{sheet_id}/entries",
+            json={"entries": [{"id": entries[0]["id"], "verified_number": "123", "verified_price": 100}]},
+        ).status_code == 200
+        # Also trigger an actual value change to verify UPDATE log entry is recorded
+        assert client.put(
+            f"/api/sheets/{sheet_id}/entries",
+            json={"entries": [{"id": entries[0]["id"], "verified_number": "321", "verified_price": 100}]},
+        ).status_code == 200
+
+        assert client.post(f"/api/sheets/{sheet_id}/verify", json={}).status_code == 200
+        assert client.post(f"/api/sheets/{sheet_id}/calculate", json={}).status_code == 200
+
+        # 1. Soft-delete the calculated sheet -> hidden from default list, visible with include_deleted=true
+        del_sheet = client.delete(f"/api/sheets/{sheet_id}")
+        assert del_sheet.status_code == 200
+        assert del_sheet.json() == {"deleted": True, "sheet_id": sheet_id}
+
+        assert client.get("/api/sheets").json() == []
+        with_deleted = client.get("/api/sheets?include_deleted=true").json()
+        assert len(with_deleted) == 1
+        assert with_deleted[0]["id"] == sheet_id
+        assert with_deleted[0]["deleted_at"] is not None
+
+        # Restore sheet cleanly
+        restore_res = client.post(f"/api/sheets/{sheet_id}/restore")
+        assert restore_res.status_code == 200
+        assert restore_res.json()["deleted_at"] is None
+        assert len(client.get("/api/sheets").json()) == 1
+
+        # 2. Delete an individual entry -> succeeds and returns updated checksums
+        entry_to_del = entries[1]["id"]
+        del_entry = client.delete(f"/api/sheets/{sheet_id}/entries/{entry_to_del}")
+        assert del_entry.status_code == 200
+        assert len(del_entry.json()["entries"]) == 1
+        assert del_entry.json()["checksums"]["level2_grand_total"]["sum_all_entries"] == "100"
+
+        # Deleting nonexistent entry returns 404
+        assert client.delete(f"/api/sheets/{sheet_id}/entries/{entry_to_del}").status_code == 404
+
+        # 3. Delete draw period -> succeeds, sets sheets.draw_period_id to NULL, keeps calc records
+        del_draw = client.delete(f"/api/draws/{draw_id}")
+        assert del_draw.status_code == 200
+        assert del_draw.json() == {"deleted": True, "draw_id": draw_id}
+        assert client.get(f"/api/draws/{draw_id}").status_code == 404
+        assert client.get(f"/api/sheets/{sheet_id}").json()["sheet"]["draw_period_id"] is None
+        assert len(client.get(f"/api/sheets/{sheet_id}/calculations").json()) == 2
+
+        # 4. Inspect audit logs (newest first, parsed before/after dicts)
+        logs = client.get("/api/audit-logs?limit=50").json()
+        actions = {(l["entity_type"], l["action"]) for l in logs}
+        assert {
+            ("sheet", "UPDATE"),
+            ("sheet", "VERIFY"),
+            ("sheet", "CALCULATE"),
+            ("sheet", "DELETE"),
+            ("sheet", "RESTORE"),
+            ("entry", "UPDATE"),
+            ("entry", "DELETE"),
+            ("draw", "UPDATE"),
+            ("draw", "DELETE"),
+            ("rule_set", "UPDATE"),
+        }.issubset(actions)
+
+        # Verify DELETE snapshots preserve original data
+        draw_del_log = next(l for l in logs if l["entity_type"] == "draw" and l["action"] == "DELETE")
+        assert draw_del_log["before"]["draw_date"] == "2026-06-01"
+        assert len(draw_del_log["before"]["restricted_numbers"]) == 1
+        assert draw_del_log["after"] is None
+
+        entry_del_log = next(l for l in logs if l["entity_type"] == "entry" and l["action"] == "DELETE")
+        assert entry_del_log["entity_id"] == entry_to_del
+        assert entry_del_log["before"]["verified_number"] == "123"
+        assert entry_del_log["after"] is None
+
+        # Verify entity_type filter works
+        sheet_logs = client.get("/api/audit-logs?entity_type=sheet").json()
+        assert sheet_logs and all(l["entity_type"] == "sheet" for l in sheet_logs)
+
+    # 5. Immutability triggers on audit_logs block UPDATE and DELETE
+    db = Database(db_path)
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        with db.connect() as conn:
+            conn.execute("UPDATE audit_logs SET summary = 'tampered'")
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        with db.connect() as conn:
+            conn.execute("DELETE FROM audit_logs")
+
+
+def test_init_db_migrates_legacy_sheets_missing_deleted_at(tmp_path: Path) -> None:
+    """Legacy SQLite DBs without ``sheets.deleted_at`` or ``audit_logs`` migrate seamlessly."""
+    legacy_db_path = tmp_path / "legacy_no_deleted_at.sqlite"
+    raw = sqlite3.connect(str(legacy_db_path))
+    raw.executescript(
+        """
+        CREATE TABLE sheets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            draw_period_id INTEGER,
+            rule_set_id INTEGER,
+            customer_name TEXT NOT NULL DEFAULT '',
+            original_filename TEXT NOT NULL,
+            stored_path TEXT NOT NULL,
+            preview_path TEXT,
+            image_width INTEGER,
+            image_height INTEGER,
+            deskew_angle TEXT NOT NULL DEFAULT '0.00',
+            grand_total INTEGER,
+            ocr_engine TEXT,
+            raw_ocr_json TEXT,
+            status TEXT NOT NULL DEFAULT 'NEW',
+            override_note TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO sheets (customer_name, original_filename, stored_path, created_at, updated_at)
+        VALUES ('Legacy Customer', 'old.png', 'old.png', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+        """
+    )
+    raw.commit()
+    raw.close()
+
+    db = Database(legacy_db_path)
+    db.init_db()
+    db.init_db()  # Idempotent
+
+    with db.connect() as conn:
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(sheets)").fetchall()}
+        assert "deleted_at" in cols
+        triggers = {
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'audit_logs'"
+            ).fetchall()
+        }
+        assert {"trg_audit_logs_no_update", "trg_audit_logs_no_delete"}.issubset(triggers)
+
+    sheets = db.list_sheets()
+    assert len(sheets) == 1
+    assert sheets[0]["customer_name"] == "Legacy Customer"
+    assert sheets[0]["deleted_at"] is None
+
+    db.soft_delete_sheet(1, reason="migration test")
+    assert db.list_sheets() == []
+    assert len(db.list_sheets(include_deleted=True)) == 1
+    logs = db.list_audit_logs()
+    assert len(logs) == 1
+    assert logs[0]["action"] == "DELETE"

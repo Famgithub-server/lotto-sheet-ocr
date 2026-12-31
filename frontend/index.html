@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ระบบอ่านโพยหวย &amp; คำนวณยอด (Lotto Sheet OCR)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=2">
+  <link rel="stylesheet" href="/static/styles.css?v=3">
 </head>
 <body>
   <!-- Top Navigation Bar -->
@@ -18,6 +18,9 @@
     </div>
 
     <div class="topbar-status" id="system-status-bar">
+      <button type="button" class="btn btn-topbar-log btn-sm" id="btn-open-audit-logs" title="ดูประวัติการแก้ไขและลบข้อมูลทั้งหมด">
+        ประวัติ Log
+      </button>
       <span class="status-pill status-neutral" id="pill-lan-url" title="LAN URL สำหรับเปิดจากโน้ตบุ๊ก">LAN: กำลังโหลด...</span>
       <span class="status-pill status-neutral" id="pill-ocr-status" title="สถานะเครื่องมือ OCR">OCR: กำลังตรวจสอบ...</span>
     </div>
@@ -110,6 +113,10 @@
         <div class="card-header">
           <h2>รายการแผ่นหวยทั้งหมด (<span id="sheets-count">0</span>)</h2>
           <div class="inline-controls">
+            <label class="checkbox-line" title="แสดงแผ่นหวยที่ถูกลบแบบ Soft Delete">
+              <input type="checkbox" id="inbox-include-deleted">
+              <span>แสดงรายการที่ลบแล้ว</span>
+            </label>
             <select id="inbox-status-filter" aria-label="กรองสถานะ">
               <option value="">ทุกสถานะ</option>
               <option value="NEW">NEW (ใหม่)</option>
@@ -446,6 +453,7 @@
                 </select>
               </label>
               <span class="status-badge" id="settings-draw-status">-</span>
+              <button type="button" class="btn btn-danger-outline btn-sm" id="btn-delete-draw" disabled>ลบงวดนี้</button>
             </div>
 
             <form id="winning-form" class="winning-form">
@@ -596,7 +604,44 @@
     </div>
   </div>
 
-  <script src="/static/canvas_zones.js?v=2"></script>
-  <script src="/static/app.js?v=2"></script>
+  <!-- Audit Log Modal -->
+  <div id="audit-log-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="audit-log-modal-title">
+    <div class="modal-box modal-box-wide">
+      <div class="modal-header-row">
+        <h3 id="audit-log-modal-title" class="audit-modal-title">ประวัติการแก้ไข/ลบ (Audit Log)</h3>
+        <div class="inline-controls">
+          <select id="audit-entity-filter" aria-label="กรองประเภทข้อมูล">
+            <option value="">ทุกประเภท</option>
+            <option value="sheet">sheet (แผ่นหวย)</option>
+            <option value="entry">entry (รายการเลข)</option>
+            <option value="draw">draw (งวดหวย)</option>
+            <option value="rule_set">rule_set (กติกา)</option>
+          </select>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-audit-logs">รีเฟรช</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-close-audit-logs">ปิด</button>
+        </div>
+      </div>
+      <p class="muted-text audit-modal-desc">บันทึกแบบถาวร (Immutable) ไม่สามารถแก้ไขหรือลบย้อนหลังได้</p>
+      <div class="table-wrap audit-modal-table-wrap">
+        <table class="data-table compact-table">
+          <thead>
+            <tr>
+              <th>เวลา</th>
+              <th>การกระทำ</th>
+              <th>ประเภท</th>
+              <th>รายละเอียด</th>
+              <th class="actions-col">ก่อน/หลัง</th>
+            </tr>
+          </thead>
+          <tbody id="audit-logs-tbody">
+            <tr><td colspan="5" class="empty-cell">กำลังโหลด...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/canvas_zones.js?v=3"></script>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>

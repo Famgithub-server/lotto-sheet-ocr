@@ -294,8 +294,12 @@
 
   async function refreshSheets() {
     try {
+      const params = new URLSearchParams();
       const status = $("inbox-status-filter").value;
-      const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+      if (status) params.set("status", status);
+      const includeDeleted = Boolean($("inbox-include-deleted") && $("inbox-include-deleted").checked);
+      if (includeDeleted) params.set("include_deleted", "true");
+      const qs = params.toString() ? `?${params.toString()}` : "";
       state.sheets = await apiFetch(`/api/sheets${qs}`);
       renderSheetsTable();
       renderCopySourceDropdown();
@@ -343,21 +347,25 @@
 
     tbody.innerHTML = state.sheets
       .map((s) => {
+        const isDeleted = Boolean(s.deleted_at);
         const cust = s.customer_name ? esc(s.customer_name) : '<span class="muted-text">(ยังไม่ระบุ)</span>';
         const gt = s.grand_total !== null && s.grand_total !== undefined ? fmtNumberStr(s.grand_total) : "-";
+        const deletedBadge = isDeleted ? ' <span class="status-badge status-DELETED">ถูกลบ</span>' : "";
+        const actionBtns = isDeleted
+          ? `<button type="button" class="btn btn-success btn-xs" data-restore-sheet="${s.id}">กู้คืน</button>`
+          : `<button type="button" class="btn btn-secondary btn-xs" data-open-sheet="${s.id}" data-open-tab="mapper">เปิดลากโซน</button>
+             <button type="button" class="btn btn-primary btn-xs" data-open-sheet="${s.id}" data-open-tab="verify">เปิดตรวจทาน</button>
+             <button type="button" class="btn btn-danger-outline btn-xs" data-delete-sheet="${s.id}">ลบ</button>`;
         return `
-          <tr>
+          <tr class="${isDeleted ? "row-deleted" : ""}">
             <td><span class="sheet-id-tag">#${s.id}</span></td>
             <td><strong>${cust}</strong></td>
             <td class="muted-text">${esc(s.original_filename)}</td>
-            <td><span class="status-badge status-${esc(s.status)}">${esc(s.status)}</span></td>
+            <td><span class="status-badge status-${esc(s.status)}">${esc(s.status)}</span>${deletedBadge}</td>
             <td class="num"><strong>${gt}</strong></td>
             <td class="muted-text">${esc(s.ocr_engine || "-")}</td>
             <td class="muted-text">${esc(fmtDateTime(s.created_at))}</td>
-            <td class="actions-col">
-              <button type="button" class="btn btn-secondary btn-xs" data-open-sheet="${s.id}" data-open-tab="mapper">เปิดลากโซน</button>
-              <button type="button" class="btn btn-primary btn-xs" data-open-sheet="${s.id}" data-open-tab="verify">เปิดตรวจทาน</button>
-            </td>
+            <td class="actions-col">${actionBtns}</td>
           </tr>
         `;
       })
@@ -458,9 +466,52 @@
     });
 
     $("inbox-status-filter").addEventListener("change", refreshSheets);
+    $("inbox-include-deleted").addEventListener("change", refreshSheets);
     $("btn-refresh-sheets").addEventListener("click", refreshSheets);
 
-    $("sheets-tbody").addEventListener("click", (e) => {
+    $("sheets-tbody").addEventListener("click", async (e) => {
+      const delBtn = e.target.closest("[data-delete-sheet]");
+      if (delBtn) {
+        const sid = Number(delBtn.dataset.deleteSheet);
+        const sObj = state.sheets.find((s) => s.id === sid);
+        const label = sObj ? `#${sid} (${sObj.customer_name || sObj.original_filename})` : `#${sid}`;
+        if (!confirm(`ต้องการลบแผ่นหวย ${label} หรือไม่?\n(ข้อมูลจะถูกซ่อนและบันทึกไว้ในประวัติ Log สามารถกู้คืนได้)`)) return;
+        try {
+          await apiFetch(`/api/sheets/${sid}`, { method: "DELETE" });
+          if (state.activeSheetId === sid) {
+            state.activeSheetId = null;
+            state.activeSheet = null;
+            state.activeZones = [];
+            state.activeEntries = [];
+            state.activeChecksums = null;
+            state.activeCalculations = [];
+            state.activeCalcSummary = null;
+            state.entriesDirty = false;
+            state.dirtyEntryKeys.clear();
+            renderMapperVisibility();
+            renderVerifyVisibility();
+          }
+          await refreshSheets();
+          showToast(`ลบแผ่นหวย ${label} แล้ว (สามารถกู้คืนได้)`, "ok");
+        } catch (err) {
+          showToast(`ลบแผ่นหวยไม่สำเร็จ: ${err.message}`, "err");
+        }
+        return;
+      }
+
+      const restoreBtn = e.target.closest("[data-restore-sheet]");
+      if (restoreBtn) {
+        const sid = Number(restoreBtn.dataset.restoreSheet);
+        try {
+          await apiFetch(`/api/sheets/${sid}/restore`, { method: "POST" });
+          await refreshSheets();
+          showToast(`กู้คืนแผ่นหวย #${sid} เรียบร้อยแล้ว`, "ok");
+        } catch (err) {
+          showToast(`กู้คืนแผ่นหวยไม่สำเร็จ: ${err.message}`, "err");
+        }
+        return;
+      }
+
       const btn = e.target.closest("[data-open-sheet]");
       if (!btn) return;
       openSheet(Number(btn.dataset.openSheet), btn.dataset.openTab || "mapper");
@@ -517,7 +568,7 @@
 
   function renderCopySourceDropdown() {
     const sel = $("copy-source-sheet");
-    const others = state.sheets.filter((s) => s.id !== state.activeSheetId);
+    const others = state.sheets.filter((s) => s.id !== state.activeSheetId && !s.deleted_at);
     sel.innerHTML =
       '<option value="">-- เลือกแผ่นต้นแบบ --</option>' +
       others
@@ -1032,11 +1083,14 @@
                     <td style="text-align:center">
                       <input type="checkbox" title="ข้ามแถวนี้" data-efield="is_blank" data-ekey="${esc(eKey)}" ${isBlank ? "checked" : ""}>
                     </td>
+                    <td style="text-align:center">
+                      <button type="button" class="btn btn-danger-outline btn-xs btn-entry-del" title="ลบแถวนี้ (บันทึก Log)" data-delete-entry="${esc(eKey)}" data-entry-id="${entry.id !== null && entry.id !== undefined ? entry.id : ""}">&times;</button>
+                    </td>
                   </tr>
                 `;
               })
               .join("")
-          : '<tr><td colspan="5" class="empty-cell">ยังไม่มีแถวในโซนนี้</td></tr>';
+          : '<tr><td colspan="6" class="empty-cell">ยังไม่มีแถวในโซนนี้</td></tr>';
 
         return `
           <div class="zone-verify-card ${cardCls}" data-verify-zone-id="${z.id}">
@@ -1059,6 +1113,7 @@
                     <th>รูป &amp; ราคา</th>
                     <th>หมายเหตุ</th>
                     <th style="width:46px;text-align:center">ข้าม</th>
+                    <th style="width:38px;text-align:center">ลบ</th>
                   </tr>
                 </thead>
                 <tbody>${rowsHtml}</tbody>
@@ -1385,8 +1440,43 @@
       }
     });
 
-    // Add manual row button
-    $("verify-zones-container").addEventListener("click", (e) => {
+    // Delete entry row & Add manual row buttons
+    $("verify-zones-container").addEventListener("click", async (e) => {
+      const delBtn = e.target.closest("[data-delete-entry]");
+      if (delBtn) {
+        const eKey = delBtn.dataset.deleteEntry;
+        const rawEntryId = delBtn.dataset.entryId;
+        const entry = findEntryByKey(eKey);
+        if (!entry) return;
+        const label = `${entry.verified_number || "-"} / ${entry.verified_price ?? "-"}`;
+        if (rawEntryId) {
+          if (!confirm(`ต้องการลบแถวนี้ (${label}) หรือไม่?\n(ระบบจะบันทึกข้อมูลเดิมไว้ในประวัติ Log)`)) return;
+          delBtn.disabled = true;
+          try {
+            const eid = Number(rawEntryId);
+            const res = await apiFetch(`/api/sheets/${state.activeSheetId}/entries/${eid}`, {
+              method: "DELETE",
+            });
+            state.activeEntries = state.activeEntries.filter((x) => x.id !== eid);
+            state.dirtyEntryKeys.delete(eKey);
+            state.entriesDirty = state.dirtyEntryKeys.size > 0;
+            state.activeChecksums = res.checksums || state.activeChecksums;
+            renderVerifyTab();
+            showToast(`ลบรายการ #${eid} (${label}) และบันทึก Log แล้ว`, "ok");
+          } catch (err) {
+            delBtn.disabled = false;
+            showToast(`ลบรายการไม่สำเร็จ: ${err.message}`, "err");
+          }
+        } else {
+          state.activeEntries = state.activeEntries.filter((x) => x !== entry);
+          state.dirtyEntryKeys.delete(eKey);
+          state.entriesDirty = state.dirtyEntryKeys.size > 0;
+          renderVerifyTab();
+          showToast("ลบแถวที่ยังไม่ได้บันทึกออกแล้ว", "info");
+        }
+        return;
+      }
+
       const btn = e.target.closest("[data-add-row-zone]");
       if (!btn) return;
       const zoneId = Number(btn.dataset.addRowZone);
@@ -1483,6 +1573,8 @@
   // TAB 4: DRAWS, WINNING NUMBERS, RESTRICTED & RULE SETS
   // -------------------------------------------------------------------------
   async function loadSelectedDrawDetail(drawId) {
+    const delDrawBtn = $("btn-delete-draw");
+    if (delDrawBtn) delDrawBtn.disabled = !drawId;
     if (!drawId) {
       state.selectedDrawDetail = null;
       $("settings-draw-status").textContent = "-";
@@ -1606,6 +1698,23 @@
       loadSelectedDrawDetail(state.selectedDrawId);
     });
 
+    $("btn-delete-draw").addEventListener("click", async () => {
+      if (!state.selectedDrawId) return;
+      const drawObj = state.draws.find((d) => d.id === state.selectedDrawId);
+      const label = drawObj ? `${drawObj.draw_date}${drawObj.label ? ` (${drawObj.label})` : ""}` : `#${state.selectedDrawId}`;
+      if (!confirm(`ต้องการลบงวด ${label} หรือไม่?\n(เลขอั้นของงวดนี้จะถูกลบไปด้วย และระบบจะเก็บข้อมูลเดิมไว้ในประวัติ Log)`)) return;
+      try {
+        await apiFetch(`/api/draws/${state.selectedDrawId}`, { method: "DELETE" });
+        state.selectedDrawId = null;
+        await refreshDraws();
+        renderSettingsTab();
+        refreshSheets();
+        showToast(`ลบงวด ${label} และบันทึก Log แล้ว`, "ok");
+      } catch (err) {
+        showToast(`ลบงวดไม่สำเร็จ: ${err.message}`, "err");
+      }
+    });
+
     $("winning-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       if (!state.selectedDrawId) {
@@ -1709,6 +1818,86 @@
   }
 
   // -------------------------------------------------------------------------
+  // Audit Log Modal
+  // -------------------------------------------------------------------------
+  async function loadAndRenderAuditLogs() {
+    const tbody = $("audit-logs-tbody");
+    const entityType = $("audit-entity-filter").value;
+    const qs = new URLSearchParams({ limit: "100" });
+    if (entityType) qs.set("entity_type", entityType);
+    tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">กำลังโหลดประวัติ...</td></tr>';
+    try {
+      const logs = await apiFetch(`/api/audit-logs?${qs.toString()}`);
+      if (!logs.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">ยังไม่มีประวัติการแก้ไขหรือลบ</td></tr>';
+        return;
+      }
+      tbody.innerHTML = logs
+        .map((log) => {
+          const hasDetails = log.before !== null || log.after !== null;
+          const beforeTxt = log.before !== null ? JSON.stringify(log.before, null, 2) : "(ไม่มี)";
+          const afterTxt = log.after !== null ? JSON.stringify(log.after, null, 2) : "(ถูกลบ / ไม่มี)";
+          const toggleBtn = hasDetails
+            ? `<button type="button" class="btn btn-secondary btn-xs" data-toggle-audit-detail="${log.id}">ดูรายละเอียด</button>`
+            : '<span class="muted-text">-</span>';
+          const detailRow = hasDetails
+            ? `<tr class="audit-detail-row hidden" id="audit-detail-${log.id}">
+                 <td colspan="5">
+                   <div class="audit-diff-grid">
+                     <div class="audit-diff-panel">
+                       <div class="audit-diff-label">ก่อน (Before)</div>
+                       <pre class="audit-json-pre">${esc(beforeTxt)}</pre>
+                     </div>
+                     <div class="audit-diff-panel">
+                       <div class="audit-diff-label">หลัง (After)</div>
+                       <pre class="audit-json-pre">${esc(afterTxt)}</pre>
+                     </div>
+                   </div>
+                 </td>
+               </tr>`
+            : "";
+          return `
+            <tr>
+              <td class="muted-text" style="white-space:nowrap">${esc(fmtDateTime(log.created_at))}</td>
+              <td><span class="action-badge action-${esc(log.action)}">${esc(log.action)}</span></td>
+              <td class="mono-input" style="font-size:11.5px">${esc(log.entity_type)}${log.entity_id !== null && log.entity_id !== undefined ? ` #${log.entity_id}` : ""}</td>
+              <td>${esc(log.summary || "-")}</td>
+              <td class="actions-col">${toggleBtn}</td>
+            </tr>
+            ${detailRow}
+          `;
+        })
+        .join("");
+    } catch (err) {
+      tbody.innerHTML = `<tr><td colspan="5" class="empty-cell">โหลดประวัติไม่สำเร็จ: ${esc(err.message)}</td></tr>`;
+    }
+  }
+
+  function initAuditLogModalEvents() {
+    const modal = $("audit-log-modal");
+    $("btn-open-audit-logs").addEventListener("click", () => {
+      modal.classList.remove("hidden");
+      loadAndRenderAuditLogs();
+    });
+    $("btn-close-audit-logs").addEventListener("click", () => {
+      modal.classList.add("hidden");
+    });
+    $("btn-refresh-audit-logs").addEventListener("click", loadAndRenderAuditLogs);
+    $("audit-entity-filter").addEventListener("change", loadAndRenderAuditLogs);
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) modal.classList.add("hidden");
+    });
+    $("audit-logs-tbody").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-toggle-audit-detail]");
+      if (!btn) return;
+      const row = $(`audit-detail-${btn.dataset.toggleAuditDetail}`);
+      if (!row) return;
+      const isHidden = row.classList.toggle("hidden");
+      btn.textContent = isHidden ? "ดูรายละเอียด" : "ซ่อนรายละเอียด";
+    });
+  }
+
+  // -------------------------------------------------------------------------
   // Global Keyboard Shortcuts
   // -------------------------------------------------------------------------
   function initGlobalEvents() {
@@ -1721,6 +1910,11 @@
     });
 
     window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !$("audit-log-modal").classList.contains("hidden")) {
+        $("audit-log-modal").classList.add("hidden");
+        return;
+      }
+
       const tag = (e.target && e.target.tagName) || "";
       const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable;
 
@@ -1751,6 +1945,7 @@
   // -------------------------------------------------------------------------
   async function boot() {
     initGlobalEvents();
+    initAuditLogModalEvents();
     initInboxEvents();
     initMapperEvents();
     initVerifyEvents();

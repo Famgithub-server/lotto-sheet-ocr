@@ -296,6 +296,9 @@ def create_app(
                         status_code=400,
                         detail=f"{field_name} must be exactly {expected_len} digits.",
                     )
+        before_draw = db.get_draw(draw_id)
+        if before_draw is None:
+            raise HTTPException(status_code=404, detail="Draw period not found.")
         updated = db.set_draw_winning(
             draw_id,
             prize_1st_last3=payload.prize_1st_last3,
@@ -304,7 +307,31 @@ def create_app(
         )
         if updated is None:
             raise HTTPException(status_code=404, detail="Draw period not found.")
+        db.add_audit_log(
+            "draw",
+            draw_id,
+            "UPDATE",
+            f"Updated winning numbers for draw {updated['draw_date']}: "
+            f"3บน={updated.get('prize_1st_last3') or '-'}, "
+            f"2บน={updated.get('prize_1st_last2') or '-'}, "
+            f"2ล่าง={updated.get('prize_bottom_2') or '-'}",
+            before={
+                k: before_draw.get(k)
+                for k in ("prize_1st_last3", "prize_1st_last2", "prize_bottom_2", "status")
+            },
+            after={
+                k: updated.get(k)
+                for k in ("prize_1st_last3", "prize_1st_last2", "prize_bottom_2", "status")
+            },
+        )
         return updated
+
+    @app.delete("/api/draws/{draw_id}")
+    def delete_draw(draw_id: int) -> dict[str, Any]:
+        deleted = db.delete_draw(draw_id)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Draw period not found.")
+        return {"deleted": True, "draw_id": draw_id}
 
     @app.get("/api/draws/{draw_id}/restricted")
     def list_restricted(draw_id: int) -> list[dict[str, Any]]:
@@ -378,6 +405,9 @@ def create_app(
                 status_code=400,
                 detail=f"odd_split_mode must be one of {VALID_ODD_SPLIT_MODES}",
             )
+        before_rule = db.get_rule_set(rule_set_id)
+        if before_rule is None:
+            raise HTTPException(status_code=404, detail="Rule set not found.")
         updated = db.update_rule_set(
             rule_set_id,
             name=payload.name,
@@ -388,14 +418,28 @@ def create_app(
         )
         if updated is None:
             raise HTTPException(status_code=404, detail="Rule set not found.")
+        db.add_audit_log(
+            "rule_set",
+            rule_set_id,
+            "UPDATE",
+            f"Updated rule set '{updated['name']}' (v{before_rule['version']} -> v{updated['version']})",
+            before=before_rule,
+            after=updated,
+        )
         return updated
 
     # ------------------------------------------------------------------
     # Sheets & Upload
     # ------------------------------------------------------------------
     @app.get("/api/sheets")
-    def list_sheets(status: str | None = Query(default=None)) -> list[dict[str, Any]]:
-        return [_decorate_sheet(s) for s in db.list_sheets(status=status)]
+    def list_sheets(
+        status: str | None = Query(default=None),
+        include_deleted: bool = Query(default=False),
+    ) -> list[dict[str, Any]]:
+        return [
+            _decorate_sheet(s)
+            for s in db.list_sheets(status=status, include_deleted=include_deleted)
+        ]
 
     @app.post("/api/sheets/upload", status_code=201)
     async def upload_sheet(
@@ -469,7 +513,32 @@ def create_app(
         updates = payload.model_dump(exclude_unset=True)
         updated = db.update_sheet(sheet_id, **updates)
         assert updated is not None
+        if updates:
+            changed_fields = [k for k in updates if sheet.get(k) != updated.get(k)]
+            if changed_fields:
+                db.add_audit_log(
+                    "sheet",
+                    sheet_id,
+                    "UPDATE",
+                    f"Updated sheet #{sheet_id} fields: {', '.join(changed_fields)}",
+                    before={k: sheet.get(k) for k in changed_fields},
+                    after={k: updated.get(k) for k in changed_fields},
+                )
         return _decorate_sheet(updated)
+
+    @app.delete("/api/sheets/{sheet_id}")
+    def delete_sheet(sheet_id: int, reason: str = Query(default="")) -> dict[str, Any]:
+        deleted = db.soft_delete_sheet(sheet_id, reason=reason)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        return {"deleted": True, "sheet_id": sheet_id}
+
+    @app.post("/api/sheets/{sheet_id}/restore")
+    def restore_sheet(sheet_id: int) -> dict[str, Any]:
+        restored = db.restore_sheet(sheet_id)
+        if restored is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        return _decorate_sheet(restored)
 
     # ------------------------------------------------------------------
     # Grid Detection & Interactive Zone Mapping
@@ -678,13 +747,77 @@ def create_app(
                     status_code=400,
                     detail="New manual entries require both zone_id and category.",
                 )
+        before_by_id = {e["id"]: e for e in db.list_entries(sheet_id)}
         updated_entries = db.update_entries_batch(sheet_id, updates)
+        after_by_id = {e["id"]: e for e in updated_entries}
+
+        tracked_fields = ("verified_number", "verified_price", "category", "is_blank", "is_verified")
+        changed_before: list[dict[str, Any]] = []
+        changed_after: list[dict[str, Any]] = []
+        for eid, after_row in after_by_id.items():
+            before_row = before_by_id.get(eid)
+            if before_row is None:
+                changed_after.append(
+                    {
+                        "id": eid,
+                        "action": "ADDED",
+                        "zone_id": after_row.get("zone_id"),
+                        "category": after_row.get("category"),
+                        "verified_number": after_row.get("verified_number"),
+                        "verified_price": after_row.get("verified_price"),
+                        "is_blank": after_row.get("is_blank"),
+                    }
+                )
+            elif any(before_row.get(f) != after_row.get(f) for f in tracked_fields):
+                changed_before.append(
+                    {"id": eid, **{f: before_row.get(f) for f in tracked_fields}}
+                )
+                changed_after.append(
+                    {"id": eid, **{f: after_row.get(f) for f in tracked_fields}}
+                )
+
+        if changed_before or changed_after:
+            added_cnt = sum(1 for r in changed_after if r.get("action") == "ADDED")
+            updated_cnt = len(changed_before)
+            parts: list[str] = []
+            if updated_cnt:
+                parts.append(f"updated {updated_cnt}")
+            if added_cnt:
+                parts.append(f"added {added_cnt}")
+            db.add_audit_log(
+                "entry",
+                sheet_id,
+                "UPDATE",
+                f"Entries modified on sheet #{sheet_id}: {', '.join(parts)}",
+                before=changed_before or None,
+                after=changed_after or None,
+            )
+
         rule_set = _get_rules_for_sheet(db, sheet)
         checksums = validate_sheet_checksums(
             zones, updated_entries, sheet.get("grand_total"), rules_map=rule_set["rules"]
         )
         return {
             "entries": [_decorate_entry(e) for e in updated_entries],
+            "checksums": checksums,
+        }
+
+    @app.delete("/api/sheets/{sheet_id}/entries/{entry_id}")
+    def delete_entry(sheet_id: int, entry_id: int) -> dict[str, Any]:
+        sheet = db.get_sheet(sheet_id)
+        if sheet is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        deleted = db.delete_entry(sheet_id, entry_id)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Entry not found.")
+        zones = db.list_zones(sheet_id)
+        entries = db.list_entries(sheet_id)
+        rule_set = _get_rules_for_sheet(db, sheet)
+        checksums = validate_sheet_checksums(
+            zones, entries, sheet.get("grand_total"), rules_map=rule_set["rules"]
+        )
+        return {
+            "entries": [_decorate_entry(e) for e in entries],
             "checksums": checksums,
         }
 
@@ -708,10 +841,27 @@ def create_app(
                         "checksums": checksums,
                     },
                 )
+        note = payload.override_note.strip() or None
         updated = db.update_sheet(
             sheet_id,
             status="VERIFIED",
-            override_note=payload.override_note.strip() or None,
+            override_note=note,
+        )
+        forced_tag = " (forced override)" if not checksums["is_valid"] and payload.force else ""
+        note_tag = f": {note}" if note else ""
+        db.add_audit_log(
+            "sheet",
+            sheet_id,
+            "VERIFY",
+            f"Verified sheet #{sheet_id}{forced_tag}{note_tag}",
+            before={"status": sheet.get("status"), "override_note": sheet.get("override_note")},
+            after={
+                "status": "VERIFIED",
+                "override_note": note,
+                "force": bool(payload.force),
+                "checksum_valid": bool(checksums["is_valid"]),
+                "error_count": checksums.get("error_count", 0),
+            },
         )
         return {"sheet": _decorate_sheet(updated or sheet), "checksums": checksums}
 
@@ -769,12 +919,31 @@ def create_app(
             records=summary.records,
         )
         updated_sheet = db.update_sheet(sheet_id, status="CALCULATED")
+        summary_dict = summary.to_dict()
+        db.add_audit_log(
+            "sheet",
+            sheet_id,
+            "CALCULATE",
+            f"Calculated sheet #{sheet_id} (batch {batch_id[:8]}): gross={summary_dict['total_gross']}, payout={summary_dict['total_payout']}, winners={summary_dict['winning_records']}",
+            before={"status": sheet.get("status")},
+            after={
+                "status": "CALCULATED",
+                "batch_id": batch_id,
+                "draw_period_id": draw_id,
+                "rule_set_id": rule_set["id"],
+                "rule_set_version": rule_set["version"],
+                "total_gross": summary_dict["total_gross"],
+                "total_net_cost": summary_dict["total_net_cost"],
+                "total_payout": summary_dict["total_payout"],
+                "winning_records": summary_dict["winning_records"],
+            },
+        )
         return {
             "batch_id": batch_id,
             "sheet": _decorate_sheet(updated_sheet or sheet),
             "rule_set": {"id": rule_set["id"], "name": rule_set["name"], "version": rule_set["version"]},
             "draw_period_id": draw_id,
-            "summary": summary.to_dict(),
+            "summary": summary_dict,
         }
 
     @app.get("/api/sheets/{sheet_id}/calculations")
@@ -784,6 +953,16 @@ def create_app(
         if db.get_sheet(sheet_id) is None:
             raise HTTPException(status_code=404, detail="Sheet not found.")
         return db.list_calculation_records(sheet_id, latest_only=latest_only)
+
+    # ------------------------------------------------------------------
+    # General Immutable Audit Logs
+    # ------------------------------------------------------------------
+    @app.get("/api/audit-logs")
+    def list_audit_logs(
+        limit: int = Query(default=100, ge=1, le=500),
+        entity_type: str | None = Query(default=None),
+    ) -> list[dict[str, Any]]:
+        return db.list_audit_logs(limit=limit, entity_type=entity_type)
 
     # ------------------------------------------------------------------
     # Export (CSV with UTF-8 BOM & XLSX)

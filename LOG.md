@@ -183,3 +183,43 @@
      - Added `test_resave_zones_reocr_and_recalculate_preserves_audit_log` covering upload -> zones -> OCR -> calculate -> re-save zones -> re-run OCR -> re-calculate, verifying both audit batches persist and immutability triggers still block `UPDATE`/`DELETE`.
      - Added `test_init_db_migrates_legacy_calculation_records_fk` verifying a pre-fix SQLite DB fails `replace_zones()` before `init_db()`, migrates idempotently with zero data loss, allows `replace_zones()`, and preserves index + both immutability triggers.
 - **Verification:** `.venv/bin/pytest -v` — **15 passed, 0 failed** (`1.27s`, 1 existing Starlette `httpx` deprecation warning). `pwsh` is not installed in this Linux container, so PowerShell parsing was verified manually for PS 5.1 compatibility.
+
+---
+
+## 2026-12-31 — Session 1 (Edit/Delete + Immutable Audit Log Feature Kickoff)
+
+- **Active Model:** Gemini Neon (Medium) *(Planner / Architect)*
+- **User Request:** Allow editing and deleting sheets, entries, and draw periods freely while keeping a complete audit log.
+- **Design:**
+  - Add append-only immutable `audit_logs` table (protected by `BEFORE UPDATE`/`BEFORE DELETE` triggers) recording `CREATE`/`UPDATE`/`DELETE`/`RESTORE`/`VERIFY`/`CALCULATE` with `before_json` and `after_json`.
+  - Add soft-delete (`deleted_at`) with automatic SQLite migration on `sheets` (plus restore endpoint) and clean delete endpoints for `sheet_entries` and `draw_periods`.
+  - Add Delete/Restore buttons and an Audit Log viewer in the lightweight Notebook UI (`?v=3` cache-bust).
+- **Delegated to:** `Gemini Helium (High)`.
+
+---
+
+## 2026-12-31 — Session 1 (Edit/Delete + Immutable Audit Log Implemented)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Changes:**
+  1. **`backend/database.py`:**
+     - Added append-only `audit_logs` table, `idx_audit_logs_created` index, and immutability triggers (`trg_audit_logs_no_update`, `trg_audit_logs_no_delete`) to `SCHEMA_SQL`.
+     - Added `deleted_at TEXT` column to `sheets` in `SCHEMA_SQL` plus idempotent `_migrate_sheets_deleted_at()` in `init_db()` so legacy Windows `db.sqlite` databases upgrade seamlessly with zero data loss.
+     - Added `add_audit_log()`, `list_audit_logs(limit, entity_type)`, `soft_delete_sheet(sheet_id, reason)`, `restore_sheet(sheet_id)`, `delete_entry(sheet_id, entry_id)`, and `delete_draw(draw_id)` (all deletes/restores write their `audit_logs` snapshot atomically inside the same SQLite transaction).
+     - Updated `list_sheets(status, include_deleted=False)` to exclude soft-deleted sheets by default unless `include_deleted=True`.
+     - Compacted sheet snapshots in `audit_logs` by replacing raw OCR payload blobs with a boolean `has_raw_ocr` flag.
+     - **Bug caught by test & fixed:** Removed `ON DELETE SET NULL` FKs on `calculation_records.draw_period_id` and `calculation_records.rule_set_id` (and expanded `_migrate_calculation_records_fk()` idempotently to drop `sheet_entries`, `draw_periods`, and `rule_sets` FKs while keeping `sheet_id -> sheets(id) ON DELETE RESTRICT`). Deleting a calculated draw period previously failed with `IntegrityError: calculation_records is immutable and cannot be updated` when SQLite fired `ON DELETE SET NULL` against `trg_calc_records_no_update`. Historical `draw_period_id`/`rule_set_id` values now remain untouched on immutable calculation rows while active `sheets.draw_period_id` cleanly unlinks to `NULL`.
+  2. **`backend/app.py`:**
+     - Updated `GET /api/sheets` with `include_deleted: bool = Query(default=False)`.
+     - Added `DELETE /api/sheets/{sheet_id}`, `POST /api/sheets/{sheet_id}/restore`, `DELETE /api/sheets/{sheet_id}/entries/{entry_id}`, `DELETE /api/draws/{draw_id}`, and `GET /api/audit-logs` (`limit`, `entity_type`).
+     - Added immutable audit logging on `PATCH /api/sheets/{id}`, `PUT /api/sheets/{id}/entries` (diffing updated/added entries), `POST /api/sheets/{id}/verify`, `POST /api/sheets/{id}/calculate`, `PUT /api/draws/{id}/winning`, and `PUT /api/rules/{id}`.
+  3. **`frontend/` (Cache-Busted to `?v=3`):**
+     - `frontend/index.html`: Bumped asset URLs to `?v=3`, added `ประวัติ Log` button in top bar, added `แสดงรายการที่ลบแล้ว` toggle in Tab 1, added `ลบงวดนี้` button in Tab 4, and added the Audit Log modal (`#audit-log-modal`).
+     - `frontend/styles.css`: Added styles for top bar log button, deleted rows/`ถูกลบ` badge, colored action badges (`UPDATE`/`DELETE`/`RESTORE`/`VERIFY`/`CALCULATE`/`CREATE`), compact entry delete button, and wide scrollable audit-log modal with expandable JSON before/after diff panels.
+     - `frontend/app.js`: Wired sheet soft-delete/restore (clearing active workspace if deleting currently opened sheet, filtering deleted sheets out of copy-zone dropdown), entry row deletion (calling API for saved rows and removing unsaved manual rows locally with instant checksum refresh), draw deletion, and the interactive audit log viewer modal with entity-type filter and expandable before/after JSON preview.
+  4. **`tests/test_api_and_image.py`:**
+     - Updated `test_frontend_static_assets_served` to assert `?v=3` cache-busting links.
+     - Added `test_soft_delete_restore_entry_draw_delete_and_audit_logs` covering full soft-delete/restore, individual entry and draw deletion (keeping `calculation_records` intact and nulling `draw_period_id`), all mutation log records, entity filtering, and `audit_logs` immutability triggers.
+     - Added `test_init_db_migrates_legacy_sheets_missing_deleted_at` verifying seamless idempotent upgrade on legacy SQLite DBs.
+- **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed and `.venv/bin/pytest -v` passed (all **17 tests**).
+- **Next Step:** Ready for `Gemini Neon (Medium)` review and GitHub push.

@@ -38,8 +38,9 @@
    - Always validate `SUM(column prices) == column subtotal` and `SUM(column subtotals) == sheet grand total`.
    - Always validate number digit-length against the active category (e.g., 2 digits for `บน`/`ล่าง`, 3 digits for `ท้ายที่ 1`/`โต๊ดท้าย`/`ท้าย+โต๊ดท้าย`).
    - Any mismatch MUST be visually highlighted for human verification; never silently auto-correct numbers without human confirmation.
-4. **Immutable Calculation Audit Trail:**
-   - Every calculation MUST record *which* rule/formula was applied, the exact inputs, and the exact outputs.
+4. **Editable/Deletable Workflow with Immutable Audit Log:**
+   - Users MUST be able to edit or delete sheets, entries, and draw periods freely without FK errors.
+   - All deletes of sheets use **soft-delete** (`deleted_at`) with restore support, and every `UPDATE`, `DELETE`, `RESTORE`, `VERIFY`, and `CALCULATE` action MUST be recorded in an append-only immutable `audit_logs` table (storing `before_json` and `after_json` snapshots).
    - Updating future payout/commission rates MUST NEVER retroactively alter historical calculation records.
    - Always preserve both `raw_ocr_value` and `verified_value` for auditability.
 5. **No Floating-Point Money Errors:**

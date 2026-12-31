@@ -2,8 +2,8 @@
 
 Key guarantees:
 - Foreign keys enabled and WAL mode for responsive local LAN access.
-- ``calculation_records`` is strictly append-only (enforced via SQLite BEFORE UPDATE/DELETE
-  triggers) so historical audit logs can never be mutated or deleted.
+- ``calculation_records`` and ``audit_logs`` are strictly append-only (enforced via SQLite
+  BEFORE UPDATE/DELETE triggers) so historical audit logs can never be mutated or deleted.
 - Monetary values stored as exact ``INTEGER`` or ``TEXT`` Decimal strings (never REAL/float).
 """
 
@@ -57,9 +57,7 @@ CALCULATION_RECORDS_TABLE_BODY = """(
     formula_text TEXT NOT NULL,
     payout_amount TEXT NOT NULL,
     calculated_at TEXT NOT NULL,
-    FOREIGN KEY (sheet_id) REFERENCES sheets(id) ON DELETE RESTRICT,
-    FOREIGN KEY (draw_period_id) REFERENCES draw_periods(id) ON DELETE SET NULL,
-    FOREIGN KEY (rule_set_id) REFERENCES rule_sets(id) ON DELETE SET NULL
+    FOREIGN KEY (sheet_id) REFERENCES sheets(id) ON DELETE RESTRICT
 )"""
 
 CALCULATION_RECORDS_INDEX_AND_TRIGGERS_SQL = (
@@ -128,6 +126,7 @@ CREATE TABLE IF NOT EXISTS sheets (
     raw_ocr_json TEXT,
     status TEXT NOT NULL DEFAULT 'NEW',
     override_note TEXT,
+    deleted_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (draw_period_id) REFERENCES draw_periods(id) ON DELETE SET NULL,
@@ -197,9 +196,7 @@ CREATE TABLE IF NOT EXISTS calculation_records (
     formula_text TEXT NOT NULL,
     payout_amount TEXT NOT NULL,
     calculated_at TEXT NOT NULL,
-    FOREIGN KEY (sheet_id) REFERENCES sheets(id) ON DELETE RESTRICT,
-    FOREIGN KEY (draw_period_id) REFERENCES draw_periods(id) ON DELETE SET NULL,
-    FOREIGN KEY (rule_set_id) REFERENCES rule_sets(id) ON DELETE SET NULL
+    FOREIGN KEY (sheet_id) REFERENCES sheets(id) ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_zones_sheet ON sheet_zones(sheet_id, zone_order);
@@ -216,6 +213,31 @@ CREATE TRIGGER IF NOT EXISTS trg_calc_records_no_delete
 BEFORE DELETE ON calculation_records
 BEGIN
     SELECT RAISE(ABORT, 'calculation_records is immutable and cannot be deleted');
+END;
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT NOT NULL,
+    entity_id INTEGER,
+    action TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    before_json TEXT,
+    after_json TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC, id DESC);
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_update
+BEFORE UPDATE ON audit_logs
+BEGIN
+    SELECT RAISE(ABORT, 'audit_logs is immutable and cannot be updated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_delete
+BEFORE DELETE ON audit_logs
+BEGIN
+    SELECT RAISE(ABORT, 'audit_logs is immutable and cannot be deleted');
 END;
 """
 
@@ -243,7 +265,12 @@ class Database:
             conn.close()
 
     def _migrate_calculation_records_fk(self) -> None:
-        """Drop legacy FK from calculation_records.entry_id to sheet_entries (idempotent).
+        """Drop legacy FKs from calculation_records to sheet_entries/draw_periods/rule_sets (idempotent).
+
+        Keeping ``ON DELETE SET NULL`` FKs on an immutable table causes ``DELETE FROM draw_periods``
+        to fire ``trg_calc_records_no_update`` and abort with ``IntegrityError``. Keeping only
+        ``sheet_id -> sheets(id)`` (sheets use soft-delete) preserves full immutability while
+        allowing entries/draws/rule sets to be freely deleted or edited.
 
         Runs outside an active transaction so ``PRAGMA foreign_keys = OFF`` takes effect.
         Preserves all audit rows, index, and both immutability triggers.
@@ -256,8 +283,11 @@ class Database:
         conn.row_factory = sqlite3.Row
         try:
             fks = conn.execute("PRAGMA foreign_key_list(calculation_records)").fetchall()
-            has_entry_fk = any(str(row["table"]).lower() == "sheet_entries" for row in fks)
-            if not has_entry_fk:
+            has_legacy_fk = any(
+                str(row["table"]).lower() in {"sheet_entries", "draw_periods", "rule_sets"}
+                for row in fks
+            )
+            if not has_legacy_fk:
                 return
 
             conn.execute("PRAGMA foreign_keys = OFF;")
@@ -283,6 +313,16 @@ class Database:
         finally:
             conn.close()
 
+    def _migrate_sheets_deleted_at(self) -> None:
+        """Add ``deleted_at`` column to legacy ``sheets`` tables (idempotent)."""
+        with self.connect() as conn:
+            cols = {
+                str(row["name"]).lower()
+                for row in conn.execute("PRAGMA table_info(sheets)").fetchall()
+            }
+            if "deleted_at" not in cols:
+                conn.execute("ALTER TABLE sheets ADD COLUMN deleted_at TEXT;")
+
     def init_db(self) -> None:
         """Create schema, run idempotent migrations, and seed the default rule set."""
         with self.connect() as conn:
@@ -303,7 +343,115 @@ class Database:
                         utc_now_iso(),
                     ),
                 )
+        self._migrate_sheets_deleted_at()
         self._migrate_calculation_records_fk()
+
+    # ------------------------------------------------------------------
+    # Immutable General Audit Log (edit / delete / restore / calc)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _compact_sheet_snapshot(sheet: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if sheet is None:
+            return None
+        snap = dict(sheet)
+        if "raw_ocr_json" in snap:
+            snap["has_raw_ocr"] = bool(snap.pop("raw_ocr_json"))
+        return snap
+
+    @staticmethod
+    def _insert_audit_log_row(
+        conn: sqlite3.Connection,
+        *,
+        entity_type: str,
+        entity_id: int | None,
+        action: str,
+        summary: str = "",
+        before: Any = None,
+        after: Any = None,
+    ) -> int:
+        before_json = (
+            json.dumps(before, ensure_ascii=False, default=str) if before is not None else None
+        )
+        after_json = (
+            json.dumps(after, ensure_ascii=False, default=str) if after is not None else None
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO audit_logs (
+                entity_type, entity_id, action, summary, before_json, after_json, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(entity_type).strip(),
+                int(entity_id) if entity_id is not None else None,
+                str(action).strip().upper(),
+                str(summary or "").strip(),
+                before_json,
+                after_json,
+                utc_now_iso(),
+            ),
+        )
+        return int(cur.lastrowid)
+
+    @staticmethod
+    def _decode_audit_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        before_raw = d.pop("before_json", None)
+        after_raw = d.pop("after_json", None)
+        d["before"] = json.loads(before_raw) if before_raw else None
+        d["after"] = json.loads(after_raw) if after_raw else None
+        return d
+
+    def add_audit_log(
+        self,
+        entity_type: str,
+        entity_id: int | None,
+        action: str,
+        summary: str = "",
+        before: Any = None,
+        after: Any = None,
+    ) -> dict[str, Any]:
+        """Append an immutable audit log record."""
+        with self.connect() as conn:
+            log_id = self._insert_audit_log_row(
+                conn,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                action=action,
+                summary=summary,
+                before=before,
+                after=after,
+            )
+            row = conn.execute("SELECT * FROM audit_logs WHERE id = ?", (log_id,)).fetchone()
+            return self._decode_audit_row(row)
+
+    def list_audit_logs(
+        self, *, limit: int = 100, entity_type: str | None = None
+    ) -> list[dict[str, Any]]:
+        """List immutable audit log records newest first."""
+        safe_limit = max(1, min(int(limit), 500))
+        with self.connect() as conn:
+            if entity_type:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM audit_logs
+                    WHERE entity_type = ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (entity_type.strip(), safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM audit_logs
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+            return [self._decode_audit_row(r) for r in rows]
 
     # ------------------------------------------------------------------
     # Draw Periods & Restricted Numbers (เลขอั้น)
@@ -364,6 +512,32 @@ class Database:
             if cur.rowcount == 0:
                 return None
         return self.get_draw(draw_id)
+
+    def delete_draw(self, draw_id: int) -> dict[str, Any] | None:
+        """Delete a draw period while preserving an immutable DELETE audit log snapshot."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM draw_periods WHERE id = ?", (draw_id,)).fetchone()
+            if row is None:
+                return None
+            before = dict(row)
+            restricted = conn.execute(
+                "SELECT * FROM restricted_numbers WHERE draw_period_id = ? ORDER BY category, number",
+                (draw_id,),
+            ).fetchall()
+            before["restricted_numbers"] = [dict(r) for r in restricted]
+
+            conn.execute("DELETE FROM draw_periods WHERE id = ?", (draw_id,))
+            label = f" ({before['label']})" if before.get("label") else ""
+            self._insert_audit_log_row(
+                conn,
+                entity_type="draw",
+                entity_id=draw_id,
+                action="DELETE",
+                summary=f"Deleted draw {before['draw_date']}{label} (with {len(before['restricted_numbers'])} restricted rules)",
+                before=before,
+                after=None,
+            )
+            return before
 
     def list_restricted(self, draw_id: int) -> list[dict[str, Any]]:
         with self.connect() as conn:
@@ -574,20 +748,82 @@ class Database:
         assert result is not None
         return result
 
-    def list_sheets(self, status: str | None = None) -> list[dict[str, Any]]:
+    def list_sheets(
+        self, status: str | None = None, *, include_deleted: bool = False
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not include_deleted:
+            clauses.append("deleted_at IS NULL")
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.connect() as conn:
-            if status:
-                rows = conn.execute(
-                    "SELECT * FROM sheets WHERE status = ? ORDER BY id DESC", (status,)
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM sheets ORDER BY id DESC").fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM sheets {where_sql} ORDER BY id DESC", params
+            ).fetchall()
             return [dict(r) for r in rows]
 
     def get_sheet(self, sheet_id: int) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM sheets WHERE id = ?", (sheet_id,)).fetchone()
             return dict(row) if row else None
+
+    def soft_delete_sheet(self, sheet_id: int, reason: str = "") -> dict[str, Any] | None:
+        """Soft-delete a sheet (set ``deleted_at``) and record a DELETE entry in ``audit_logs``."""
+        now = utc_now_iso()
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM sheets WHERE id = ?", (sheet_id,)).fetchone()
+            if row is None:
+                return None
+            before = dict(row)
+            if before.get("deleted_at") is not None:
+                return before
+            conn.execute(
+                "UPDATE sheets SET deleted_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, sheet_id),
+            )
+            after = dict(conn.execute("SELECT * FROM sheets WHERE id = ?", (sheet_id,)).fetchone())
+            name = before.get("customer_name") or before.get("original_filename") or f"#{sheet_id}"
+            note = f" — {reason.strip()}" if reason and reason.strip() else ""
+            self._insert_audit_log_row(
+                conn,
+                entity_type="sheet",
+                entity_id=sheet_id,
+                action="DELETE",
+                summary=f"Soft-deleted sheet #{sheet_id} ({name}){note}",
+                before=self._compact_sheet_snapshot(before),
+                after=self._compact_sheet_snapshot(after),
+            )
+            return after
+
+    def restore_sheet(self, sheet_id: int) -> dict[str, Any] | None:
+        """Restore a soft-deleted sheet and record a RESTORE entry in ``audit_logs``."""
+        now = utc_now_iso()
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM sheets WHERE id = ?", (sheet_id,)).fetchone()
+            if row is None:
+                return None
+            before = dict(row)
+            if before.get("deleted_at") is None:
+                return before
+            conn.execute(
+                "UPDATE sheets SET deleted_at = NULL, updated_at = ? WHERE id = ?",
+                (now, sheet_id),
+            )
+            after = dict(conn.execute("SELECT * FROM sheets WHERE id = ?", (sheet_id,)).fetchone())
+            name = before.get("customer_name") or before.get("original_filename") or f"#{sheet_id}"
+            self._insert_audit_log_row(
+                conn,
+                entity_type="sheet",
+                entity_id=sheet_id,
+                action="RESTORE",
+                summary=f"Restored sheet #{sheet_id} ({name})",
+                before=self._compact_sheet_snapshot(before),
+                after=self._compact_sheet_snapshot(after),
+            )
+            return after
 
     def update_sheet(self, sheet_id: int, **fields: Any) -> dict[str, Any] | None:
         allowed = {
@@ -786,6 +1022,41 @@ class Database:
                         ),
                     )
         return self.list_entries(sheet_id)
+
+    def delete_entry(self, sheet_id: int, entry_id: int) -> dict[str, Any] | None:
+        """Delete a single entry from ``sheet_entries`` and log a DELETE snapshot in ``audit_logs``."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM sheet_entries WHERE id = ? AND sheet_id = ?",
+                (entry_id, sheet_id),
+            ).fetchone()
+            if row is None:
+                return None
+            before = dict(row)
+            before["is_blank"] = bool(before["is_blank"])
+            before["is_verified"] = bool(before["is_verified"])
+            before["flags"] = json.loads(before.pop("flags_json") or "[]")
+
+            conn.execute(
+                "DELETE FROM sheet_entries WHERE id = ? AND sheet_id = ?",
+                (entry_id, sheet_id),
+            )
+            num_disp = before.get("verified_number") or before.get("raw_ocr_number") or "-"
+            price_disp = (
+                before.get("verified_price")
+                if before.get("verified_price") is not None
+                else (before.get("raw_ocr_price") or "-")
+            )
+            self._insert_audit_log_row(
+                conn,
+                entity_type="entry",
+                entity_id=entry_id,
+                action="DELETE",
+                summary=f"Deleted entry #{entry_id} on sheet #{sheet_id} ({before['category']}: {num_disp} = {price_disp})",
+                before=before,
+                after=None,
+            )
+            return before
 
     # ------------------------------------------------------------------
     # Immutable Calculation Audit Log
