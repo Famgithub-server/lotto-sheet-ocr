@@ -18,7 +18,17 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
-from .calculator import DEFAULT_THAI_RULES, CalculationRecord, normalize_decimal, to_decimal
+from .calculator import (
+    DEFAULT_THAI_RULES,
+    CalculationRecord,
+    RestrictedRule,
+    _find_restricted,
+    normalize_decimal,
+    resolve_category_rule,
+    round_money,
+    split_combined_price,
+    to_decimal,
+)
 from .config import DB_PATH
 
 
@@ -345,6 +355,67 @@ class Database:
                 )
         self._migrate_sheets_deleted_at()
         self._migrate_calculation_records_fk()
+
+    def has_tables(self) -> bool:
+        """Return True if the SQLite database file exists and contains at least one user table."""
+        if not self.db_path.exists():
+            return False
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+    def create_backup(self, backup_dir: Path, keep_last: int = 14, *, unique: bool = False) -> Path:
+        """Create a WAL-safe online SQLite backup snapshot and prune older snapshots."""
+        target_dir = Path(backup_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(timezone.utc)
+        if unique:
+            filename = f"db_{now.strftime('%Y%m%d_%H%M%S_%f')}.sqlite"
+        else:
+            filename = f"db_{now.strftime('%Y%m%d')}.sqlite"
+        dest_path = target_dir / filename
+        tmp_path = target_dir / f".{filename}.{uuid.uuid4().hex}.tmp"
+
+        src_conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        dst_conn = sqlite3.connect(str(tmp_path), check_same_thread=False)
+        try:
+            src_conn.backup(dst_conn)
+            dst_conn.commit()
+        finally:
+            dst_conn.close()
+            src_conn.close()
+
+        tmp_path.replace(dest_path)
+
+        if keep_last > 0:
+            snapshots = sorted(
+                (p for p in target_dir.glob("db_*.sqlite") if p.is_file()),
+                key=lambda p: p.name,
+            )
+            if len(snapshots) > keep_last:
+                for old_path in snapshots[:-keep_last]:
+                    old_path.unlink(missing_ok=True)
+
+        return dest_path
+
+    def export_online_backup_to(self, dest_path: Path) -> Path:
+        """Write a fresh WAL-safe online SQLite backup snapshot to ``dest_path``."""
+        target = Path(dest_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        src_conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        dst_conn = sqlite3.connect(str(target), check_same_thread=False)
+        try:
+            src_conn.backup(dst_conn)
+            dst_conn.commit()
+        finally:
+            dst_conn.close()
+            src_conn.close()
+        return target
 
     # ------------------------------------------------------------------
     # Immutable General Audit Log (edit / delete / restore / calc)
@@ -1385,4 +1456,186 @@ class Database:
             "by_sheet": by_sheet,
             "by_customer": by_customer,
             "all_winners": all_winners,
+        }
+
+    def get_draw_exposure(self, draw_id: int) -> dict[str, Any] | None:
+        """Aggregate exact bet exposure per ``(category, number)`` across non-deleted sheets in a draw.
+
+        Splits ``ท้าย+โต๊ดท้าย`` 50/50 using each sheet's rule set ``odd_split_mode`` into
+        ``ท้ายที่ 1`` and ``โต๊ดท้าย`` legs so the operator sees true total payout risk per number.
+        """
+        draw = self.get_draw(draw_id)
+        if draw is None:
+            return None
+
+        restricted_rules = [RestrictedRule.from_dict(r) for r in draw.get("restricted_numbers", [])]
+        default_rule_set = self.get_rule_set(None)
+
+        with self.connect() as conn:
+            sheet_rows = conn.execute(
+                """
+                SELECT id, customer_name, rule_set_id
+                FROM sheets
+                WHERE draw_period_id = ? AND deleted_at IS NULL
+                ORDER BY id ASC
+                """,
+                (draw_id,),
+            ).fetchall()
+
+            rule_set_cache: dict[int, dict[str, Any]] = {}
+            if default_rule_set is not None:
+                rule_set_cache[int(default_rule_set["id"])] = default_rule_set
+
+            buckets: dict[tuple[str, str], dict[str, Any]] = {}
+            total_bet_all = Decimal("0")
+
+            for sr in sheet_rows:
+                sid = int(sr["id"])
+                raw_cust = str(sr["customer_name"] or "").strip()
+                norm_cust = raw_cust if raw_cust else "ไม่ระบุชื่อ"
+
+                rid_raw = sr["rule_set_id"]
+                active_rs: dict[str, Any] | None = None
+                if rid_raw is not None:
+                    rid = int(rid_raw)
+                    if rid not in rule_set_cache:
+                        rrow = conn.execute(
+                            "SELECT * FROM rule_sets WHERE id = ?", (rid,)
+                        ).fetchone()
+                        if rrow is not None:
+                            rule_set_cache[rid] = self._decode_rule_row(rrow)
+                    active_rs = rule_set_cache.get(rid)
+                if active_rs is None:
+                    active_rs = default_rule_set
+
+                rules_map = active_rs["rules"] if active_rs is not None else DEFAULT_THAI_RULES
+                odd_split_mode = str(
+                    active_rs.get("odd_split_mode", "DECIMAL") if active_rs is not None else "DECIMAL"
+                ).upper()
+
+                entry_rows = conn.execute(
+                    """
+                    SELECT category, verified_number, verified_price
+                    FROM sheet_entries
+                    WHERE sheet_id = ? AND is_blank = 0
+                    ORDER BY id ASC
+                    """,
+                    (sid,),
+                ).fetchall()
+
+                for er in entry_rows:
+                    num = str(er["verified_number"] or "").strip()
+                    price_raw = er["verified_price"]
+                    if not num or price_raw in (None, ""):
+                        continue
+                    try:
+                        gross_price = normalize_decimal(to_decimal(price_raw))
+                    except (TypeError, ValueError):
+                        continue
+                    if gross_price <= Decimal("0"):
+                        continue
+
+                    raw_cat = str(er["category"] or "").strip()
+                    canonical_cat, cfg = resolve_category_rule(raw_cat, rules_map)
+                    if cfg is None or canonical_cat is None:
+                        legs = [(raw_cat, gross_price, Decimal("0"), None)]
+                    else:
+                        match_mode = str(cfg.get("match_mode", "")).upper()
+                        if match_mode == "LAST3_SPLIT_50_50":
+                            straight_amt, rumble_amt, _ = split_combined_price(
+                                gross_price, odd_split_mode
+                            )
+                            straight_rate = to_decimal(cfg.get("straight_payout_rate", "500"))
+                            rumble_rate = to_decimal(cfg.get("rumble_payout_rate", "100"))
+                            restricted_straight = _find_restricted(
+                                canonical_cat, num, restricted_rules
+                            ) or _find_restricted("ท้ายที่ 1", num, restricted_rules)
+                            restricted_rumble = _find_restricted(
+                                canonical_cat, num, restricted_rules
+                            ) or _find_restricted("โต๊ดท้าย", num, restricted_rules)
+                            legs = [
+                                ("ท้ายที่ 1", straight_amt, straight_rate, restricted_straight),
+                                ("โต๊ดท้าย", rumble_amt, rumble_rate, restricted_rumble),
+                            ]
+                        else:
+                            payout_rate = to_decimal(cfg.get("payout_rate", "0"))
+                            restricted = _find_restricted(canonical_cat, num, restricted_rules)
+                            legs = [(canonical_cat, gross_price, payout_rate, restricted)]
+
+                    for leg_cat, leg_amt, base_rate, restricted_rule in legs:
+                        if leg_amt <= Decimal("0"):
+                            continue
+                        is_restricted = restricted_rule is not None
+                        if restricted_rule is not None:
+                            if restricted_rule.custom_payout_rate is not None:
+                                eff_rate = normalize_decimal(restricted_rule.custom_payout_rate)
+                            else:
+                                eff_rate = normalize_decimal(
+                                    base_rate * restricted_rule.payout_factor
+                                )
+                        else:
+                            eff_rate = normalize_decimal(base_rate)
+
+                        leg_potential = leg_amt * eff_rate
+                        total_bet_all += leg_amt
+
+                        key = (leg_cat, num)
+                        bucket = buckets.get(key)
+                        if bucket is None:
+                            bucket = {
+                                "category": leg_cat,
+                                "number": num,
+                                "bet_count": 0,
+                                "_sheet_ids": set(),
+                                "_customers": set(),
+                                "_total_bet": Decimal("0"),
+                                "_payout_rate": eff_rate,
+                                "is_restricted": is_restricted,
+                                "_potential_payout": Decimal("0"),
+                            }
+                            buckets[key] = bucket
+
+                        bucket["bet_count"] += 1
+                        bucket["_sheet_ids"].add(sid)
+                        bucket["_customers"].add(norm_cust)
+                        bucket["_total_bet"] += leg_amt
+                        bucket["_potential_payout"] += leg_potential
+                        if is_restricted:
+                            bucket["is_restricted"] = True
+                        if eff_rate > bucket["_payout_rate"]:
+                            bucket["_payout_rate"] = eff_rate
+
+        items: list[dict[str, Any]] = []
+        for b in buckets.values():
+            total_bet_val = normalize_decimal(b["_total_bet"])
+            potential_val = normalize_decimal(round_money(b["_potential_payout"]))
+            payout_rate_val = normalize_decimal(b["_payout_rate"])
+            items.append(
+                {
+                    "category": b["category"],
+                    "number": b["number"],
+                    "bet_count": b["bet_count"],
+                    "sheet_count": len(b["_sheet_ids"]),
+                    "customers": sorted(b["_customers"]),
+                    "total_bet": str(total_bet_val),
+                    "payout_rate": str(payout_rate_val),
+                    "is_restricted": bool(b["is_restricted"]),
+                    "potential_payout": str(potential_val),
+                }
+            )
+
+        items.sort(
+            key=lambda it: (
+                -to_decimal(it["potential_payout"]),
+                -to_decimal(it["total_bet"]),
+                it["category"],
+                it["number"],
+            )
+        )
+
+        return {
+            "draw": draw,
+            "total_unique_numbers": len(items),
+            "total_bet_all": str(normalize_decimal(total_bet_all)),
+            "items": items,
         }

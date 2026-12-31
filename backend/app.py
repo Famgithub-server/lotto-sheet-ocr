@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -23,6 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from . import config
 from .calculator import (
@@ -39,7 +41,13 @@ from .calculator import (
     validate_sheet_checksums,
 )
 from .database import Database
-from .image_ops import detect_grid, save_uncertain_mini_strip, save_zone_strip, slice_zone_rows
+from .image_ops import (
+    detect_grid,
+    rotate_sheet_90,
+    save_uncertain_mini_strip,
+    save_zone_strip,
+    slice_zone_rows,
+)
 from .inbox_watcher import InboxWatcher, import_image_file
 from .ocr_engine import (
     RECOMMENDED_OLLAMA_MODELS,
@@ -58,6 +66,8 @@ from .scanner import (
     scan_from_wia,
 )
 
+
+logger = logging.getLogger(__name__)
 
 HYBRID_MINI_STRIP_MAX_ROWS = 6
 
@@ -109,6 +119,10 @@ class SheetPatchRequest(BaseModel):
     draw_period_id: int | None = None
     rule_set_id: int | None = None
     grand_total: int | None = None
+
+
+class RotateSheetRequest(BaseModel):
+    angle: int
 
 
 class ZoneItem(BaseModel):
@@ -180,10 +194,16 @@ class ScannerScanRequest(BaseModel):
 # ---------------------------------------------------------------------------
 # Serialization Helpers
 # ---------------------------------------------------------------------------
-def _decorate_sheet(sheet: dict[str, Any]) -> dict[str, Any]:
+def _decorate_sheet(sheet: dict[str, Any], *, cache_bust: int | None = None) -> dict[str, Any]:
     out = dict(sheet)
     rel_preview = config.to_public_relative_path(out.get("preview_path"), config.PREVIEWS_DIR)
-    out["preview_url"] = f"/previews/{rel_preview}" if rel_preview else None
+    if rel_preview:
+        url = f"/previews/{rel_preview}"
+        if cache_bust is not None:
+            url = f"{url}?t={cache_bust}"
+        out["preview_url"] = url
+    else:
+        out["preview_url"] = None
     if out.get("raw_ocr_json"):
         try:
             out["raw_ocr"] = json.loads(out["raw_ocr_json"])
@@ -374,6 +394,17 @@ def _execute_sheet_ocr(
 
     rule_set = _get_rules_for_sheet(db, sheet)
     rules_map = rule_set["rules"]
+
+    # On full-sheet OCR, wipe stale crops from deleted/replaced zones before slicing new ones.
+    if only_zone_id is None:
+        sheet_crops_dir = config.CROPS_DIR / f"sheet_{sheet_id}"
+        if sheet_crops_dir.exists():
+            for existing_crop in sheet_crops_dir.iterdir():
+                if existing_crop.is_file():
+                    try:
+                        existing_crop.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     # Slice all target zones upfront so we keep every cell crop thumbnail in Tab 3
     # and know exact total row count for accurate ETA reporting.
@@ -800,6 +831,16 @@ def create_app(
     async def lifespan(_app: FastAPI):
         config.ensure_directories()
         db.init_db()
+        try:
+            if db.db_path.exists() and db.has_tables():
+                default_backups = (config.BASE_DIR / "data" / "backups").resolve()
+                if config.BACKUPS_DIR.resolve() != default_backups:
+                    target_backups_dir = config.BACKUPS_DIR
+                else:
+                    target_backups_dir = db.db_path.resolve().parent / "backups"
+                db.create_backup(target_backups_dir)
+        except Exception as exc:
+            logger.warning("Automatic startup SQLite backup skipped: %s", exc)
         if should_watch:
             watcher.start()
         try:
@@ -868,9 +909,80 @@ def create_app(
                 "sheets": str(config.SHEETS_DIR),
                 "previews": str(config.PREVIEWS_DIR),
                 "crops": str(config.CROPS_DIR),
+                "backups": str(config.BACKUPS_DIR),
                 "db": str(db.db_path),
             },
         }
+
+    @app.get("/api/system/backup")
+    def download_system_backup() -> FileResponse:
+        if not db.db_path.exists():
+            raise HTTPException(status_code=404, detail="Database file not found.")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        try:
+            db.export_online_backup_to(tmp_path)
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail=f"Failed to create database backup: {exc}") from exc
+        return FileResponse(
+            str(tmp_path),
+            media_type="application/x-sqlite3",
+            filename=f"lotto_backup_{stamp}.sqlite",
+            background=BackgroundTask(lambda: tmp_path.unlink(missing_ok=True)),
+        )
+
+    @app.post("/api/system/cleanup-crops")
+    def cleanup_orphan_crops() -> dict[str, int]:
+        if not config.CROPS_DIR.exists():
+            return {"removed_files": 0, "freed_bytes": 0}
+        referenced: set[Path] = set()
+        valid_sheet_ids: set[int] = set()
+        with db.connect() as conn:
+            for row in conn.execute("SELECT id FROM sheets").fetchall():
+                valid_sheet_ids.add(int(row["id"]))
+            for row in conn.execute(
+                "SELECT number_crop_path, price_crop_path FROM sheet_entries"
+            ).fetchall():
+                for col in ("number_crop_path", "price_crop_path"):
+                    val = row[col]
+                    if val:
+                        try:
+                            referenced.add(Path(val).resolve())
+                        except OSError:
+                            pass
+
+        removed_files = 0
+        freed_bytes = 0
+        for item in sorted(config.CROPS_DIR.rglob("*"), reverse=True):
+            if item.is_file():
+                try:
+                    resolved = item.resolve()
+                except OSError:
+                    continue
+                if resolved not in referenced:
+                    try:
+                        sz = item.stat().st_size
+                        item.unlink(missing_ok=True)
+                        removed_files += 1
+                        freed_bytes += sz
+                    except OSError:
+                        pass
+            elif item.is_dir() and item != config.CROPS_DIR:
+                # Drop empty sheet_* folders (especially for removed sheet IDs)
+                folder_is_orphan = False
+                if item.name.startswith("sheet_"):
+                    raw_id = item.name[len("sheet_") :]
+                    if raw_id.isdigit() and int(raw_id) not in valid_sheet_ids:
+                        folder_is_orphan = True
+                try:
+                    if not any(item.iterdir()) and (folder_is_orphan or item.parent == config.CROPS_DIR):
+                        item.rmdir()
+                except OSError:
+                    pass
+
+        return {"removed_files": removed_files, "freed_bytes": freed_bytes}
 
     @app.post("/api/inbox/scan")
     def trigger_inbox_scan() -> dict[str, Any]:
@@ -967,6 +1079,13 @@ def create_app(
         if summary is None:
             raise HTTPException(status_code=404, detail="Draw period not found.")
         return summary
+
+    @app.get("/api/draws/{draw_id}/exposure")
+    def get_draw_exposure(draw_id: int) -> dict[str, Any]:
+        exposure = db.get_draw_exposure(draw_id)
+        if exposure is None:
+            raise HTTPException(status_code=404, detail="Draw period not found.")
+        return exposure
 
     @app.post("/api/draws/{draw_id}/calculate-all")
     def batch_calculate_draw(draw_id: int) -> dict[str, Any]:
@@ -1165,8 +1284,37 @@ def create_app(
                 ]
             )
 
+        # Sheet 4: ยอดรวมแยกตามเลข
+        exposure = db.get_draw_exposure(draw_id) or {"items": []}
+        ws_exp = wb.create_sheet("ยอดรวมแยกตามเลข")
+        ws_exp.append(
+            [
+                "ประเภท",
+                "ตัวเลข",
+                "จำนวนใบ",
+                "ลูกค้า",
+                "ยอดซื้อรวม",
+                "อัตราจ่าย",
+                "เลขอั้น",
+                "ยอดเสี่ยงจ่ายสูงสุด",
+            ]
+        )
+        for item in exposure.get("items", []):
+            ws_exp.append(
+                [
+                    item["category"],
+                    item["number"],
+                    item["sheet_count"],
+                    ", ".join(item.get("customers", [])),
+                    item["total_bet"],
+                    item["payout_rate"],
+                    "ใช่" if item["is_restricted"] else "ไม่",
+                    item["potential_payout"],
+                ]
+            )
+
         # Keep reasonable column widths for Thai readability in Excel
-        for ws in (ws_cust, ws_sheet, ws_win):
+        for ws in (ws_cust, ws_sheet, ws_win, ws_exp):
             for col_cells in ws.columns:
                 max_len = 0
                 col_letter = col_cells[0].column_letter
@@ -1443,6 +1591,48 @@ def create_app(
         if restored is None:
             raise HTTPException(status_code=404, detail="Sheet not found.")
         return _decorate_sheet(restored)
+
+    @app.post("/api/sheets/{sheet_id}/rotate")
+    def rotate_sheet(sheet_id: int, payload: RotateSheetRequest) -> dict[str, Any]:
+        if payload.angle not in (90, 180, 270):
+            raise HTTPException(status_code=400, detail="angle must be 90, 180, or 270.")
+        sheet = db.get_sheet(sheet_id)
+        if sheet is None:
+            raise HTTPException(status_code=404, detail="Sheet not found.")
+        img_path = Path(sheet["stored_path"])
+        if not img_path.exists():
+            raise HTTPException(status_code=404, detail="Stored sheet image file is missing.")
+        rot = rotate_sheet_90(
+            img_path,
+            config.PREVIEWS_DIR,
+            angle=payload.angle,
+            sheet_id=sheet_id,
+            max_width=config.PREVIEW_MAX_WIDTH,
+            jpeg_quality=config.PREVIEW_JPEG_QUALITY,
+        )
+        updated = db.update_sheet(
+            sheet_id,
+            image_width=rot["width"],
+            image_height=rot["height"],
+            preview_path=rot["preview_path"],
+        )
+        assert updated is not None
+        db.add_audit_log(
+            "sheet",
+            sheet_id,
+            "UPDATE",
+            f"Rotated sheet #{sheet_id} by {payload.angle}° ({sheet.get('image_width')}x{sheet.get('image_height')} -> {rot['width']}x{rot['height']})",
+            before={
+                "image_width": sheet.get("image_width"),
+                "image_height": sheet.get("image_height"),
+            },
+            after={
+                "image_width": rot["width"],
+                "image_height": rot["height"],
+                "angle": payload.angle,
+            },
+        )
+        return _decorate_sheet(updated, cache_bust=int(time.time() * 1000))
 
     # ------------------------------------------------------------------
     # Grid Detection & Interactive Zone Mapping

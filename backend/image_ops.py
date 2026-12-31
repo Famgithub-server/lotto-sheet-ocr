@@ -139,6 +139,51 @@ def preprocess_sheet(
     }
 
 
+def rotate_sheet_90(
+    image_path: str | Path,
+    preview_dir: str | Path,
+    *,
+    angle: int,
+    sheet_id: int | None = None,
+    max_width: int = 1600,
+    jpeg_quality: int = 82,
+) -> dict[str, Any]:
+    """Rotate a sheet image in-place by 90/180/270 degrees clockwise and regenerate preview."""
+    rotate_codes = {
+        90: cv2.ROTATE_90_CLOCKWISE,
+        180: cv2.ROTATE_180,
+        270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+    }
+    angle_int = int(angle)
+    if angle_int not in rotate_codes:
+        raise ValueError(f"angle must be one of (90, 180, 270), got {angle!r}")
+
+    src = Path(image_path)
+    img = read_image(src)
+    rotated = cv2.rotate(img, rotate_codes[angle_int])
+    write_image(src, rotated, quality=95)
+
+    h, w = rotated.shape[:2]
+    if w > max_width:
+        scale = float(max_width) / float(w)
+        preview = cv2.resize(
+            rotated, (max_width, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA
+        )
+    else:
+        preview = rotated
+
+    preview_name = f"sheet_{sheet_id}_preview.jpg" if sheet_id is not None else f"{src.stem}_preview.jpg"
+    preview_path = Path(preview_dir) / preview_name
+    write_image(preview_path, preview, quality=jpeg_quality)
+
+    return {
+        "preview_path": str(preview_path),
+        "width": int(w),
+        "height": int(h),
+        "angle": angle_int,
+    }
+
+
 def _cluster_positions(positions: np.ndarray, min_gap: int) -> list[int]:
     """Collapse adjacent 1D line pixels into single representative line coordinates."""
     if len(positions) == 0:
@@ -198,7 +243,7 @@ def detect_grid(image_path: str | Path) -> dict[str, Any]:
     v_mask = cv2.dilate(v_mask, np.ones((3, 3), dtype=np.uint8), iterations=1)
 
     y_px = _extract_line_positions(h_mask, axis=0, min_coverage=0.25, min_gap=max(6, h // 150))
-    x_px = _extract_line_positions(v_mask, axis=1, min_coverage=0.20, min_gap=max(6, w // 150))
+    x_px = _extract_line_positions(v_mask, axis=1, min_coverage=0.17, min_gap=max(6, w // 150))
 
     # Restrict lines to table region when sufficient grid structure is found
     x_lines = [round(x / float(w), 5) for x in x_px]

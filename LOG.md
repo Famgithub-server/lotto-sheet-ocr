@@ -727,3 +727,59 @@
      - Added `test_rapidocr_in_memory_onnx_threads_and_global_hybrid_batching` covering `intra_op_num_threads=1`/`inter_op_num_threads=1`, zero-disk-read `np.ndarray` input (asserting `read_image` is never called), `0.62` staying on fast rec-only path, and 2 same-digit zones (2 uncertain rows each) batching into **only 1 Ollama mini-strip call**.
 - **Verification:** `.venv/bin/pytest -v` — **37 passed, 0 failed** (`4.66s`, 1 existing Starlette `httpx` deprecation warning); `scripts/move_to_c_ssd.bat` ASCII check passed (`2685` bytes).
 - **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.
+
+---
+
+## 2026-12-31 — Session 1 (Full-System Hardening & Lottery Risk Dashboard Kickoff — Items 1–8)
+
+- **Active Model:** Gemini Neon (Medium/High) *(Architect)*
+- **Scope (`?v=17`, delegated to `Gemini Helium (High)`):**
+  1. **90° Image Rotation (`POST /api/sheets/{id}/rotate`):** Rotate stored scan & regenerate preview (`90`/`180`/`270` CW) + `หมุนซ้าย 90°` / `หมุนขวา 90°` buttons in Tab 2.
+  2. **Automatic Online SQLite Backup + 1-Click Download (`data/backups/`, `GET /api/system/backup`):** Rolling 14-day backup on server startup using `sqlite3.Connection.backup()` + Download Backup button in Tab 4.
+  3. **`.tif`/`.tiff`/`.webp` Support:** Add to `SUPPORTED_IMAGE_EXTENSIONS` in `backend/config.py` so frontend, upload, and `InboxWatcher` match.
+  4. **Orphan Crop Cleanup:** Automatically remove stale crop files inside `data/crops/sheet_{id}/` on full-sheet OCR runs + safe maintenance endpoint (`POST /api/system/cleanup-crops`).
+  5. **Inbox Auto-Assign Latest Draw:** `InboxWatcher` automatically links imported scans to the latest draw period if one exists.
+  6. **Number Exposure / Top Risk Numbers Dashboard (`GET /api/draws/{id}/exposure`):** Aggregate all non-deleted sheets' bets by `(category, number)` (splitting `ท้าย+โต๊ดท้าย` 50/50 into `ท้ายที่ 1` & `โต๊ดท้าย`), compute exact `Decimal` total bet & potential payout, display in Tab 4 with category filter & search, and include as Sheet 4 (`ยอดรวมแยกตามเลข`) in `GET /api/draws/{id}/export/xlsx`.
+  7. **Tab 1 Search & Draw Filter:** Add draw-period filter dropdown + customer/filename live search box in Tab 1.
+  8. **Improved `Auto-Grid` Vertical Line Sensitivity:** Lower vertical `min_coverage` from `0.20` to `0.17` in `backend/image_ops.py` for more reliable 9-column-pair detection on faint scan edges.
+
+---
+
+## 2026-12-31 — Session 1 (Full-System Hardening & Lottery Risk Dashboard Complete — `?v=17`)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Upgrades:**
+  1. **90° Sheet Image Rotation (`backend/image_ops.py`, `backend/app.py`, `frontend/`):**
+     - Added `rotate_sheet_90()` supporting clockwise `90`/`180`/`270` degrees (`cv2.rotate`), in-place image save (`quality=95`), and preview regeneration.
+     - Added `POST /api/sheets/{sheet_id}/rotate` returning decorated sheet with cache-busting `?t=<ms>` preview URL, updating `image_width`/`image_height`/`preview_path`, and appending an `UPDATE` record to `audit_logs`.
+     - Added **หมุนซ้าย 90°** (`angle=270`) and **หมุนขวา 90°** (`angle=90`) buttons in Tab 2 toolbar; clears stale grid overlay and reloads canvas preview with cache-busting `?t=<Date.now()>`.
+  2. **Automatic Rolling SQLite Backup + 1-Click Download (`backend/config.py`, `backend/database.py`, `backend/app.py`, `frontend/`):**
+     - Added `BACKUPS_DIR = _env_path("LOTTO_BACKUPS_DIR", DATA_DIR / "backups")` to `backend/config.py` and `ensure_directories()`.
+     - Added `Database.has_tables()`, `Database.create_backup(backup_dir, keep_last=14, unique=False)` (WAL-safe `sqlite3.Connection.backup()` with atomic temp-replace and chronological pruning), and `Database.export_online_backup_to()`.
+     - Wired startup auto-backup inside FastAPI `lifespan` wrapped in `try/except`, safely resolving isolated test DB backups to `<db_dir>/backups` so automated tests never overwrite production backups.
+     - Added `GET /api/system/backup` returning a downloadable attachment `lotto_backup_YYYYMMDD_HHMMSS.sqlite` with automatic temp-file cleanup via `BackgroundTask`.
+     - Added compact **สำรองข้อมูล & ดูแลระบบ** card in Tab 4 with **สำรองฐานข้อมูล (.sqlite)** download link and **ล้างไฟล์ครอปเก่า** button.
+  3. **`.tif` / `.tiff` / `.webp` Support (`backend/config.py`, `backend/inbox_watcher.py`):**
+     - Expanded `SUPPORTED_IMAGE_EXTENSIONS` to `{".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}` so upload API and `InboxWatcher` match `frontend/index.html`.
+  4. **Automatic Orphan Crop Cleanup (`backend/app.py`):**
+     - Updated `_execute_sheet_ocr()` (when `only_zone_id is None`) to remove stale files inside `CROPS_DIR / f"sheet_{sheet_id}"` before slicing fresh crops.
+     - Added `POST /api/system/cleanup-crops` removing unreferenced crop files and empty `sheet_*` directories while preserving all active entry crops (including soft-deleted sheets so restore stays intact), returning `{"removed_files", "freed_bytes"}`.
+  5. **`InboxWatcher` Auto-Assign Latest Draw Period (`backend/inbox_watcher.py`):**
+     - `InboxWatcher.scan_inbox_once()` now fetches `draws = self.db.list_draws()` and passes `draw_period_id = draws[0]["id"] if draws else None` to `import_image_file()`.
+  6. **Number Exposure / Top Risk Numbers Dashboard (`backend/database.py`, `backend/app.py`, `frontend/`):**
+     - Added `Database.get_draw_exposure(draw_id)` using exact `Decimal` math: aggregates non-blank entries across non-deleted sheets assigned to `draw_id`, splits `ท้าย+โต๊ดท้าย` 50/50 using each sheet's rule set `odd_split_mode` into `ท้ายที่ 1` and `โต๊ดท้าย`, applies draw `เลขอั้น` effective rates (matching `calculator.py`), and sorts by `potential_payout` desc then `total_bet` desc.
+     - Added `GET /api/draws/{draw_id}/exposure` (404 when missing).
+     - Added 4th worksheet `"ยอดรวมแยกตามเลข"` to `GET /api/draws/{draw_id}/export/xlsx` with exact exposure columns.
+     - Added `#draw-exposure-card` in Tab 4 with category filter (`ทุกประเภท`, `ท้ายที่ 1`, `โต๊ดท้าย`, `บน`, `ล่าง`), quick number search input, top-3 high-risk row highlighting, and `เลขอั้น` badges.
+  7. **Tab 1 Search & Draw Period Filter (`frontend/index.html`, `frontend/app.js`, `frontend/styles.css`):**
+     - Added `#inbox-draw-filter` (populated dynamically by `refreshDraws()`) and `#inbox-search-input` filtering `state.sheets` live in memory by customer name, sheet ID, or original filename.
+  8. **Improved `Auto-Grid` Vertical Line Sensitivity (`backend/image_ops.py`):**
+     - Lowered vertical line `min_coverage` in `detect_grid()` from `0.20` to `0.17`.
+- **Static Asset Bump:** Updated `frontend/index.html` static asset URLs to `?v=17` and updated `test_frontend_static_assets_served` + `test_draw_summary_by_customer_winners_and_xlsx_export` (4-sheet workbook assertion).
+- **New Tests (`tests/test_api_and_image.py`):**
+  - `test_rotate_sheet_endpoint_and_audit`
+  - `test_system_backup_download_and_pruning`
+  - `test_tif_webp_upload_and_inbox_auto_draw`
+  - `test_orphan_crop_cleanup_full_ocr_and_endpoint`
+  - `test_draw_exposure_exact_split_restricted_and_xlsx`
+- **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` re-run pending below.

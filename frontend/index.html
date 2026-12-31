@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ระบบอ่านโพยหวย &amp; คำนวณยอด (Lotto Sheet OCR)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=16">
+  <link rel="stylesheet" href="/static/styles.css?v=17">
 </head>
 <body>
   <!-- Top Navigation Bar -->
@@ -115,11 +115,15 @@
       <div class="card">
         <div class="card-header">
           <h2>รายการแผ่นหวยทั้งหมด (<span id="sheets-count">0</span>)</h2>
-          <div class="inline-controls">
+          <div class="inline-controls header-actions-wrap">
             <label class="checkbox-line" title="แสดงแผ่นหวยที่ถูกลบแบบ Soft Delete">
               <input type="checkbox" id="inbox-include-deleted">
               <span>แสดงรายการที่ลบแล้ว</span>
             </label>
+            <input type="search" id="inbox-search-input" class="inbox-search-input" placeholder="ค้นหาชื่อลูกค้า / เลขใบ / ชื่อไฟล์..." aria-label="ค้นหาแผ่นหวย">
+            <select id="inbox-draw-filter" aria-label="กรองงวดหวย">
+              <option value="">ทุกงวด</option>
+            </select>
             <select id="inbox-status-filter" aria-label="กรองสถานะ">
               <option value="">ทุกสถานะ</option>
               <option value="NEW">NEW (ใหม่)</option>
@@ -224,6 +228,12 @@
             </button>
             <button type="button" class="btn btn-primary btn-sm" id="btn-auto-map-all" title="ตรวจจับตารางและสร้างกรอบทุกคู่คอลัมน์อัตโนมัติในคลิกเดียว">
               สร้างกรอบทุกคอลัมน์ (1 คลิก)
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-rotate-left" title="หมุนภาพทวนเข็มนาฬิกา 90°">
+              หมุนซ้าย 90°
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-rotate-right" title="หมุนภาพตามเข็มนาฬิกา 90°">
+              หมุนขวา 90°
             </button>
             <select id="mapper-zoom" aria-label="ขนาดซูมภาพ" class="zoom-select">
               <option value="fit">พอดีจอ</option>
@@ -764,6 +774,57 @@
           </div>
         </div>
       </div>
+
+      <!-- Number Exposure / Top Risk Numbers Dashboard -->
+      <div class="card draw-exposure-card" id="draw-exposure-card">
+        <div class="card-header">
+          <h2>ยอดรวมแยกตามเลข (เช็กเลขเสี่ยง / ตัดส่ง)</h2>
+          <div class="inline-controls header-actions-wrap">
+            <span class="muted-text" id="exposure-count-summary">0 เลข</span>
+            <select id="exposure-category-filter" aria-label="กรองประเภทตัวเลข">
+              <option value="">ทุกประเภท</option>
+              <option value="ท้ายที่ 1">ท้ายที่ 1</option>
+              <option value="โต๊ดท้าย">โต๊ดท้าย</option>
+              <option value="บน">บน</option>
+              <option value="ล่าง">ล่าง</option>
+            </select>
+            <input type="search" id="exposure-search-input" class="exposure-search-input" placeholder="ค้นหาตัวเลข..." aria-label="ค้นหาตัวเลข">
+          </div>
+        </div>
+        <p class="muted-text exposure-desc">รวมยอดแทงสุทธิจากทุกใบในงวด (แยก <code>ท้าย+โต๊ดท้าย</code> 50/50 เป็น <code>ท้ายที่ 1</code> และ <code>โต๊ดท้าย</code> อัตโนมัติ) เรียงจากยอดเสี่ยงจ่ายสูงสุด</p>
+        <div class="table-wrap">
+          <table class="data-table compact-table">
+            <thead>
+              <tr>
+                <th style="width:46px">#</th>
+                <th>ประเภท</th>
+                <th>ตัวเลข</th>
+                <th class="num">จำนวนใบ</th>
+                <th>ลูกค้า</th>
+                <th class="num">ยอดซื้อรวม</th>
+                <th class="num">อัตราจ่าย</th>
+                <th>เลขอั้น</th>
+                <th class="num">ยอดเสี่ยงจ่ายสูงสุด</th>
+              </tr>
+            </thead>
+            <tbody id="draw-exposure-tbody">
+              <tr><td colspan="9" class="empty-cell">เลือกงวดด้านบนเพื่อดูยอดรวมแยกตามเลข</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- System Maintenance & Backup Card -->
+      <div class="card compact-card system-maint-card">
+        <div class="card-header">
+          <h3>สำรองข้อมูล &amp; ดูแลระบบ (Backup &amp; Maintenance)</h3>
+          <div class="inline-controls header-actions-wrap">
+            <a class="btn btn-secondary btn-sm" id="btn-download-backup" href="/api/system/backup" download>สำรองฐานข้อมูล (.sqlite)</a>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-cleanup-crops">ล้างไฟล์ครอปเก่า</button>
+          </div>
+        </div>
+        <div class="muted-text" id="system-maint-status">ระบบสำรองฐานข้อมูลอัตโนมัติรายวัน (เก็บย้อนหลัง 14 วัน) และล้างไฟล์ครอปเก่าที่ไม่ใช้งานได้ทันที</div>
+      </div>
     </section>
   </main>
 
@@ -834,7 +895,7 @@
     </div>
   </div>
 
-  <script src="/static/canvas_zones.js?v=16"></script>
-  <script src="/static/app.js?v=16"></script>
+  <script src="/static/canvas_zones.js?v=17"></script>
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>

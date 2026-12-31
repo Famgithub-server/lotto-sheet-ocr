@@ -1,6 +1,6 @@
 """Background scanner hot-folder watcher for ``data/inbox/``.
 
-Watches for newly scanned image files (``.jpg``, ``.jpeg``, ``.png``, ``.bmp``),
+Watches for newly scanned image files (``.jpg``, ``.jpeg``, ``.png``, ``.bmp``, ``.tif``, ``.tiff``, ``.webp``),
 waits briefly for scanner write completion, imports them into ``data/sheets/``,
 generates lightweight previews, and inserts ``NEW`` sheet records into SQLite.
 """
@@ -127,6 +127,8 @@ class InboxWatcher:
         """Scan ``inbox_dir`` once and import all stable supported image files."""
         self.inbox_dir.mkdir(parents=True, exist_ok=True)
         imported: list[dict[str, Any]] = []
+        draws = self.db.list_draws()
+        latest_draw_id = draws[0]["id"] if draws else None
         candidates = sorted(
             p
             for p in self.inbox_dir.iterdir()
@@ -141,6 +143,7 @@ class InboxWatcher:
                     db=self.db,
                     sheets_dir=self.sheets_dir,
                     previews_dir=self.previews_dir,
+                    draw_period_id=latest_draw_id,
                     remove_source=True,
                 )
                 imported.append(sheet)

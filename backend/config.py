@@ -19,6 +19,7 @@ INBOX_DIR = _env_path("LOTTO_INBOX_DIR", DATA_DIR / "inbox")
 SHEETS_DIR = _env_path("LOTTO_SHEETS_DIR", DATA_DIR / "sheets")
 PREVIEWS_DIR = _env_path("LOTTO_PREVIEWS_DIR", DATA_DIR / "previews")
 CROPS_DIR = _env_path("LOTTO_CROPS_DIR", DATA_DIR / "crops")
+BACKUPS_DIR = _env_path("LOTTO_BACKUPS_DIR", DATA_DIR / "backups")
 DB_PATH = _env_path("LOTTO_DB_PATH", DATA_DIR / "db.sqlite")
 FRONTEND_DIR = _env_path("LOTTO_FRONTEND_DIR", BASE_DIR / "frontend")
 
@@ -29,7 +30,7 @@ PORT = int(os.getenv("LOTTO_PORT", "8000"))
 # Image preview optimization for 4 GB RAM Notebook client
 PREVIEW_MAX_WIDTH = int(os.getenv("LOTTO_PREVIEW_MAX_WIDTH", "1600"))
 PREVIEW_JPEG_QUALITY = int(os.getenv("LOTTO_PREVIEW_JPEG_QUALITY", "82"))
-SUPPORTED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp"}
+SUPPORTED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 
 # Local offline OCR settings (Option B: 100% offline)
 DEFAULT_OCR_ENGINE = os.getenv("LOTTO_OCR_ENGINE", "rapidocr")
@@ -44,7 +45,7 @@ DISABLE_INBOX_WATCHER = os.getenv("LOTTO_DISABLE_WATCHER", "0") == "1"
 
 def ensure_directories() -> None:
     """Create required runtime directories if they do not exist."""
-    for path in (DATA_DIR, INBOX_DIR, SHEETS_DIR, PREVIEWS_DIR, CROPS_DIR):
+    for path in (DATA_DIR, INBOX_DIR, SHEETS_DIR, PREVIEWS_DIR, CROPS_DIR, BACKUPS_DIR):
         path.mkdir(parents=True, exist_ok=True)
 
 

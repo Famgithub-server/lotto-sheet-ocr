@@ -263,9 +263,18 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css?v=16" in index_res.text
-        assert "/static/canvas_zones.js?v=16" in index_res.text
-        assert "/static/app.js?v=16" in index_res.text
+        assert "/static/styles.css?v=17" in index_res.text
+        assert "/static/canvas_zones.js?v=17" in index_res.text
+        assert "/static/app.js?v=17" in index_res.text
+        assert "btn-rotate-left" in index_res.text
+        assert "btn-rotate-right" in index_res.text
+        assert "btn-download-backup" in index_res.text
+        assert "btn-cleanup-crops" in index_res.text
+        assert "draw-exposure-card" in index_res.text
+        assert "exposure-category-filter" in index_res.text
+        assert "exposure-search-input" in index_res.text
+        assert "inbox-draw-filter" in index_res.text
+        assert "inbox-search-input" in index_res.text
         assert "btn-scan-hardware" in index_res.text
         assert "btn-auto-map-all" in index_res.text
         assert "btn-next-unverified-sheet" in index_res.text
@@ -2265,12 +2274,12 @@ def test_draw_summary_by_customer_winners_and_xlsx_export(
         assert summary["all_winners"][0]["number"] == "123"
         assert summary["all_winners"][0]["payout_amount"] == "50000"
 
-        # Export 3-sheet Excel workbook
+        # Export 4-sheet Excel workbook
         xlsx_res = client.get(f"/api/draws/{draw_id}/export/xlsx")
         assert xlsx_res.status_code == 200
         assert "spreadsheetml.sheet" in xlsx_res.headers.get("content-type", "")
         wb = openpyxl.load_workbook(io.BytesIO(xlsx_res.content))
-        assert wb.sheetnames == ["สรุปตามลูกค้า", "สรุปแยกตามใบ", "รายการถูกรางวัล"]
+        assert wb.sheetnames == ["สรุปตามลูกค้า", "สรุปแยกตามใบ", "รายการถูกรางวัล", "ยอดรวมแยกตามเลข"]
         assert wb["สรุปตามลูกค้า"].max_row == 3  # header + 2 customers
         assert wb["สรุปแยกตามใบ"].max_row == 4  # header + 3 sheets
         assert wb["รายการถูกรางวัล"].max_row == 2  # header + 1 winner
@@ -2942,3 +2951,360 @@ def test_rapidocr_in_memory_onnx_threads_and_global_hybrid_batching(
 
         captured = capsys.readouterr().out
         assert f"[OCR] Sheet #{sid} complete via hybrid: 6 rows in" in captured
+
+
+def test_rotate_sheet_endpoint_and_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    monkeypatch.setattr(config, "BACKUPS_DIR", tmp_path / "data" / "backups")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    src = _create_synthetic_sheet(tmp_path / "rect.png")
+    app = create_app(db_path=db_path, enable_watcher=False)
+    with TestClient(app) as client:
+        up = client.post(
+            "/api/sheets/upload",
+            files={"file": ("rect.png", src.read_bytes(), "image/png")},
+        )
+        assert up.status_code == 201
+        sheet = up.json()
+        sid = sheet["id"]
+        orig_w, orig_h = sheet["image_width"], sheet["image_height"]
+        assert orig_w != orig_h
+
+        # Invalid angle rejected
+        bad = client.post(f"/api/sheets/{sid}/rotate", json={"angle": 45})
+        assert bad.status_code == 400
+
+        # 90° clockwise swaps width & height and adds cache-busting query param
+        r90 = client.post(f"/api/sheets/{sid}/rotate", json={"angle": 90})
+        assert r90.status_code == 200
+        rot90 = r90.json()
+        assert rot90["image_width"] == orig_h
+        assert rot90["image_height"] == orig_w
+        assert "?t=" in rot90["preview_url"]
+
+        # Preview file on disk matches rotated orientation
+        preview_img = cv2.imread(rot90["preview_path"])
+        assert preview_img is not None
+        assert preview_img.shape[1] < preview_img.shape[0]
+
+        # 270° counter-clockwise rotates back to original dimensions
+        r270 = client.post(f"/api/sheets/{sid}/rotate", json={"angle": 270})
+        assert r270.status_code == 200
+        assert r270.json()["image_width"] == orig_w
+        assert r270.json()["image_height"] == orig_h
+
+        # Audit log recorded both UPDATE entries
+        logs = client.get("/api/audit-logs?entity_type=sheet").json()
+        rot_logs = [l for l in logs if l["action"] == "UPDATE" and "Rotated sheet" in l["summary"]]
+        assert len(rot_logs) == 2
+
+
+def test_system_backup_download_and_pruning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    backups_dir = tmp_path / "data" / "backups"
+    monkeypatch.setattr(config, "BACKUPS_DIR", backups_dir)
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    with TestClient(app) as client:
+        draw_res = client.post("/api/draws", json={"draw_date": "2026-12-16", "label": "Test Backup"})
+        assert draw_res.status_code == 201
+
+        # Automatic backup created at startup (empty seeded schema)
+        assert list(backups_dir.glob("db_*.sqlite"))
+
+        # Download online backup and confirm draw row is intact
+        dl = client.get("/api/system/backup")
+        assert dl.status_code == 200
+        assert "attachment;" in dl.headers.get("content-disposition", "")
+        assert "lotto_backup_" in dl.headers.get("content-disposition", "")
+        dl_path = tmp_path / "downloaded.sqlite"
+        dl_path.write_bytes(dl.content)
+
+        conn = sqlite3.connect(str(dl_path))
+        try:
+            row = conn.execute(
+                "SELECT draw_date, label FROM draw_periods WHERE draw_date = '2026-12-16'"
+            ).fetchone()
+            assert row == ("2026-12-16", "Test Backup")
+        finally:
+            conn.close()
+
+    # Verify rolling pruning keeps only keep_last snapshots
+    prune_dir = tmp_path / "prune_backups"
+    prune_dir.mkdir(parents=True, exist_ok=True)
+    for day in range(1, 17):
+        (prune_dir / f"db_202601{day:02d}.sqlite").write_bytes(b"old")
+    db = Database(db_path)
+    created = db.create_backup(prune_dir, keep_last=14)
+    remaining = sorted(p.name for p in prune_dir.glob("db_*.sqlite"))
+    assert len(remaining) == 14
+    assert created.name in remaining
+    assert "db_20260101.sqlite" not in remaining
+    assert "db_20260102.sqlite" not in remaining
+    assert "db_20260103.sqlite" not in remaining
+
+
+def test_tif_webp_upload_and_inbox_auto_draw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    monkeypatch.setattr(config, "BACKUPS_DIR", tmp_path / "data" / "backups")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    # Confirm extensions list includes tif, tiff, webp
+    assert {".tif", ".tiff", ".webp"}.issubset(config.SUPPORTED_IMAGE_EXTENSIONS)
+
+    img = np.full((300, 400, 3), 255, dtype=np.uint8)
+    cv2.rectangle(img, (20, 20), (380, 280), (40, 40, 40), 2)
+    ok_tif, buf_tif = cv2.imencode(".tif", img)
+    ok_webp, buf_webp = cv2.imencode(".webp", img)
+    assert ok_tif and ok_webp
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    with TestClient(app) as client:
+        r_tif = client.post(
+            "/api/sheets/upload",
+            files={"file": ("scan.tif", buf_tif.tobytes(), "image/tiff")},
+        )
+        assert r_tif.status_code == 201
+        r_webp = client.post(
+            "/api/sheets/upload",
+            files={"file": ("scan.webp", buf_webp.tobytes(), "image/webp")},
+        )
+        assert r_webp.status_code == 201
+
+        # Create two draw periods; InboxWatcher must auto-assign the latest one
+        d_old = client.post("/api/draws", json={"draw_date": "2026-10-01", "label": "Older"}).json()
+        d_new = client.post("/api/draws", json={"draw_date": "2026-11-01", "label": "Latest"}).json()
+        assert d_old["id"] != d_new["id"]
+
+        (config.INBOX_DIR / "auto_scan.webp").write_bytes(buf_webp.tobytes())
+        scan_res = client.post("/api/inbox/scan")
+        assert scan_res.status_code == 200
+        assert scan_res.json()["imported_count"] == 1
+        assert scan_res.json()["sheets"][0]["draw_period_id"] == d_new["id"]
+
+
+def test_orphan_crop_cleanup_full_ocr_and_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    monkeypatch.setattr(config, "BACKUPS_DIR", tmp_path / "data" / "backups")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    src = _create_synthetic_sheet(tmp_path / "clean.png")
+    app = create_app(db_path=db_path, enable_watcher=False)
+    with TestClient(app) as client:
+        up = client.post(
+            "/api/sheets/upload",
+            files={"file": ("clean.png", src.read_bytes(), "image/png")},
+        )
+        sid = up.json()["id"]
+        client.post(
+            f"/api/sheets/{sid}/zones",
+            json={
+                "zones": [
+                    {
+                        "label": "Z1",
+                        "category": "ท้ายที่ 1",
+                        "x": 0.08,
+                        "y": 0.13,
+                        "w": 0.28,
+                        "h": 0.78,
+                        "split_ratio": 0.5,
+                    }
+                ]
+            },
+        )
+
+        # Plant a stale crop in sheet_<sid> before running full-sheet OCR
+        sheet_crops = config.CROPS_DIR / f"sheet_{sid}"
+        sheet_crops.mkdir(parents=True, exist_ok=True)
+        stale_file = sheet_crops / "old_deleted_zone_r999_num.jpg"
+        stale_file.write_bytes(b"stale-bytes")
+
+        ocr_res = client.post(f"/api/sheets/{sid}/ocr", json={"engine": "mock", "skip_blank": True})
+        assert ocr_res.status_code == 200
+        assert not stale_file.exists()
+
+        # Confirm current referenced crops exist
+        entries = ocr_res.json()["entries"]
+        assert len(entries) >= 1
+        active_crop = Path(entries[0]["number_crop_path"])
+        assert active_crop.exists()
+
+        # Plant an orphan folder (sheet_9999) + unreferenced extra file in active folder
+        orphan_dir = config.CROPS_DIR / "sheet_9999"
+        orphan_dir.mkdir(parents=True, exist_ok=True)
+        orphan_file = orphan_dir / "zone_1_r000_num.jpg"
+        orphan_file.write_bytes(b"x" * 123)
+        extra_file = sheet_crops / "global_mini_d3_0.jpg"
+        extra_file.write_bytes(b"y" * 45)
+
+        clean_res = client.post("/api/system/cleanup-crops")
+        assert clean_res.status_code == 200
+        payload = clean_res.json()
+        assert payload["removed_files"] == 2
+        assert payload["freed_bytes"] == 168
+        assert not orphan_file.exists()
+        assert not extra_file.exists()
+        assert not orphan_dir.exists()
+        assert active_crop.exists()
+
+
+def test_draw_exposure_exact_split_restricted_and_xlsx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    monkeypatch.setattr(config, "BACKUPS_DIR", tmp_path / "data" / "backups")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    src = _create_synthetic_sheet(tmp_path / "exp.png")
+    app = create_app(db_path=db_path, enable_watcher=False)
+    with TestClient(app) as client:
+        # 404 for unknown draw
+        assert client.get("/api/draws/9999/exposure").status_code == 404
+
+        draw = client.post("/api/draws", json={"draw_date": "2026-12-01", "label": "Risk Check"}).json()
+        draw_id = draw["id"]
+
+        # Restrict ท้ายที่ 1 / 123 to half pay (x0.5 -> rate 250 instead of 500)
+        rest_res = client.post(
+            f"/api/draws/{draw_id}/restricted",
+            json={"category": "ท้ายที่ 1", "number": "123", "payout_factor": "0.5", "note": "จ่ายครึ่ง"},
+        )
+        assert rest_res.status_code == 201
+
+        def _make_sheet_with_entries(customer: str, rows: list[tuple[str, str, int]]) -> int:
+            s = client.post(
+                "/api/sheets/upload",
+                files={"file": (f"{customer}.png", src.read_bytes(), "image/png")},
+                data={"customer_name": customer, "draw_period_id": str(draw_id)},
+            ).json()
+            sid = s["id"]
+            z = client.post(
+                f"/api/sheets/{sid}/zones",
+                json={
+                    "zones": [
+                        {
+                            "label": "Z1",
+                            "category": "ท้ายที่ 1",
+                            "x": 0.1,
+                            "y": 0.1,
+                            "w": 0.2,
+                            "h": 0.5,
+                        }
+                    ]
+                },
+            ).json()["zones"][0]
+            client.put(
+                f"/api/sheets/{sid}/entries",
+                json={
+                    "entries": [
+                        {
+                            "zone_id": z["id"],
+                            "row_index": i,
+                            "category": cat,
+                            "verified_number": num,
+                            "verified_price": price,
+                            "is_blank": False,
+                            "is_verified": True,
+                        }
+                        for i, (cat, num, price) in enumerate(rows)
+                    ]
+                },
+            )
+            return sid
+
+        # Sheet 1 (Ann): 123 ท้ายที่ 1 = 100, 123 ท้าย+โต๊ดท้าย = 15 (odd split -> 7.5 + 7.5)
+        _make_sheet_with_entries(
+            "แอน",
+            [("ท้ายที่ 1", "123", 100), ("ท้าย+โต๊ดท้าย", "123", 15), ("บน", "88", 50)],
+        )
+        # Sheet 2 (Bob): 456 ท้ายที่ 1 = 100 (unrestricted -> 100 * 500 = 50000!)
+        _make_sheet_with_entries(
+            "บ็อบ",
+            [("ท้ายที่ 1", "456", 100), ("ล่าง", "99", 200)],
+        )
+        # Sheet 3 (Deleted): must be excluded from exposure
+        s3 = _make_sheet_with_entries("ถูกลบ", [("ท้ายที่ 1", "456", 999)])
+        client.delete(f"/api/sheets/{s3}")
+
+        exp_res = client.get(f"/api/draws/{draw_id}/exposure")
+        assert exp_res.status_code == 200
+        exp = exp_res.json()
+        assert exp["total_unique_numbers"] == 5
+        # Total bet: 100 + 7.5 + 7.5 + 50 + 100 + 200 = 465
+        assert exp["total_bet_all"] == "465"
+
+        items = exp["items"]
+        # Top risk: 456 ท้ายที่ 1 (100 * 500 = 50000)
+        assert items[0]["category"] == "ท้ายที่ 1"
+        assert items[0]["number"] == "456"
+        assert items[0]["total_bet"] == "100"
+        assert items[0]["payout_rate"] == "500"
+        assert items[0]["is_restricted"] is False
+        assert items[0]["potential_payout"] == "50000"
+
+        # 2nd risk: 123 ท้ายที่ 1 (107.5 * 250 = 26875, restricted!)
+        assert items[1]["category"] == "ท้ายที่ 1"
+        assert items[1]["number"] == "123"
+        assert items[1]["total_bet"] == "107.5"
+        assert items[1]["payout_rate"] == "250"
+        assert items[1]["is_restricted"] is True
+        assert items[1]["potential_payout"] == "26875"
+        assert items[1]["customers"] == ["แอน"]
+        assert items[1]["sheet_count"] == 1
+
+        # 3rd risk: 99 ล่าง (200 * 70 = 14000)
+        assert items[2]["category"] == "ล่าง"
+        assert items[2]["number"] == "99"
+        assert items[2]["potential_payout"] == "14000"
+
+        # Verify split rumble leg for 123 โต๊ดท้าย = 7.5 * 100 = 750
+        rumble_123 = next(it for it in items if it["category"] == "โต๊ดท้าย" and it["number"] == "123")
+        assert rumble_123["total_bet"] == "7.5"
+        assert rumble_123["payout_rate"] == "100"
+        assert rumble_123["is_restricted"] is False
+        assert rumble_123["potential_payout"] == "750"
+
+        # Verify 4th Excel worksheet "ยอดรวมแยกตามเลข"
+        xlsx_res = client.get(f"/api/draws/{draw_id}/export/xlsx")
+        assert xlsx_res.status_code == 200
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_res.content))
+        assert "ยอดรวมแยกตามเลข" in wb.sheetnames
+        assert len(wb.sheetnames) == 4
+        ws_exp = wb["ยอดรวมแยกตามเลข"]
+        assert ws_exp.max_row == 6  # header + 5 unique (category, number) rows
+        assert ws_exp.cell(row=1, column=1).value == "ประเภท"
+        assert ws_exp.cell(row=1, column=8).value == "ยอดเสี่ยงจ่ายสูงสุด"
+        assert ws_exp.cell(row=2, column=2).value == "456"
+        assert ws_exp.cell(row=2, column=8).value == "50000"
+        assert ws_exp.cell(row=3, column=2).value == "123"
+        assert ws_exp.cell(row=3, column=7).value == "ใช่"
+        assert ws_exp.cell(row=3, column=8).value == "26875"

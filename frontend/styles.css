@@ -1977,6 +1977,80 @@ tr.row-winner td:first-child {
 .text-ok { color: var(--ok); font-weight: 700; }
 .text-err { color: var(--err); font-weight: 700; }
 
+/* ---------------- Hardening & Risk Dashboard (v17) ---------------- */
+.inbox-search-input {
+  min-width: 210px;
+  padding: 5px 9px;
+  font-size: 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #fff;
+}
+
+.exposure-search-input {
+  width: 145px;
+  padding: 5px 9px;
+  font-family: var(--mono);
+  font-size: 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #fff;
+}
+
+.draw-exposure-card,
+.system-maint-card {
+  margin-top: 12px;
+}
+
+.exposure-desc {
+  margin: -4px 0 10px;
+  font-size: 12.5px;
+}
+
+.risk-row-high {
+  background: #fff7ed;
+}
+
+.risk-row-high:hover {
+  background: #ffedd5;
+}
+
+.risk-row-high td:first-child {
+  box-shadow: inset 3px 0 0 #ea580c;
+}
+
+.risk-payout-high {
+  color: #c2410c;
+  font-weight: 800;
+}
+
+.risk-rank {
+  display: inline-block;
+  min-width: 22px;
+  text-align: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  background: var(--surface-alt);
+  color: var(--text-muted);
+}
+
+.risk-row-high .risk-rank {
+  background: #ffedd5;
+  color: #c2410c;
+}
+
+.system-maint-card h3 {
+  margin: 0;
+  font-size: 14.5px;
+}
+
+.system-maint-card .card-header {
+  margin-bottom: 6px;
+}
+
 /* ---------------- Responsive ---------------- */
 @media (max-width: 1024px) {
   .grid-inbox-top,

@@ -52,6 +52,7 @@
     selectedDrawId: null,
     selectedDrawDetail: null,
     selectedDrawSummary: null,
+    selectedDrawExposure: null,
     selectedRuleId: null,
     mapper: null,
     selectedZoneIndex: -1,
@@ -441,6 +442,14 @@
       }
       uploadSel.innerHTML = drawOptionsHtml(uploadVal);
       $("mapper-draw-id").innerHTML = drawOptionsHtml(state.activeSheet?.draw_period_id, "-- ไม่ระบุ --");
+      const inboxDrawSel = $("inbox-draw-filter");
+      if (inboxDrawSel) {
+        const prevInboxDraw = inboxDrawSel.value;
+        inboxDrawSel.innerHTML = drawOptionsHtml(prevInboxDraw, "ทุกงวด");
+        if (prevInboxDraw && !Array.from(inboxDrawSel.options).some((o) => o.value === prevInboxDraw)) {
+          inboxDrawSel.value = "";
+        }
+      }
     } catch (err) {
       showToast(`โหลดรายชื่องวดไม่สำเร็จ: ${err.message}`, "err");
     }
@@ -504,14 +513,47 @@
   // -------------------------------------------------------------------------
   function renderSheetsTable() {
     const tbody = $("sheets-tbody");
-    $("sheets-count").textContent = String(state.sheets.length);
+    const drawFilterEl = $("inbox-draw-filter");
+    const searchEl = $("inbox-search-input");
+    const drawFilter = drawFilterEl ? drawFilterEl.value : "";
+    const query = searchEl ? searchEl.value.trim().toLowerCase() : "";
+
+    const filtered = state.sheets.filter((s) => {
+      if (drawFilter && String(s.draw_period_id ?? "") !== drawFilter) {
+        return false;
+      }
+      if (query) {
+        const idStr = `#${s.id}`;
+        const custStr = String(s.customer_name || "").toLowerCase();
+        const fileStr = String(s.original_filename || "").toLowerCase();
+        if (
+          !idStr.includes(query) &&
+          !String(s.id).includes(query) &&
+          !custStr.includes(query) &&
+          !fileStr.includes(query)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const isFiltered = Boolean(drawFilter || query);
+    $("sheets-count").textContent = isFiltered
+      ? `${filtered.length}/${state.sheets.length}`
+      : String(state.sheets.length);
 
     if (!state.sheets.length) {
       tbody.innerHTML = '<tr><td colspan="8" class="empty-cell">ยังไม่มีแผ่นหวยในระบบ &mdash; อัปโหลดรูปหรือกดสแกนโฟลเดอร์ Inbox</td></tr>';
       return;
     }
 
-    tbody.innerHTML = state.sheets
+    if (!filtered.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="empty-cell">ไม่พบแผ่นหวยที่ตรงกับเงื่อนไขการค้นหา</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = filtered
       .map((s) => {
         const isDeleted = Boolean(s.deleted_at);
         const cust = s.customer_name ? esc(s.customer_name) : '<span class="muted-text">(ยังไม่ระบุ)</span>';
@@ -681,6 +723,14 @@
 
     $("inbox-status-filter").addEventListener("change", refreshSheets);
     $("inbox-include-deleted").addEventListener("change", refreshSheets);
+    const inboxDrawFilter = $("inbox-draw-filter");
+    if (inboxDrawFilter) {
+      inboxDrawFilter.addEventListener("change", renderSheetsTable);
+    }
+    const inboxSearchInput = $("inbox-search-input");
+    if (inboxSearchInput) {
+      inboxSearchInput.addEventListener("input", renderSheetsTable);
+    }
     $("btn-refresh-sheets").addEventListener("click", refreshSheets);
 
     $("sheets-tbody").addEventListener("click", async (e) => {
@@ -942,6 +992,53 @@
     $("mapper-zoom").addEventListener("change", (e) => {
       if (state.mapper) state.mapper.setZoom(e.target.value);
     });
+
+    // 90° sheet rotation controls
+    async function rotateActiveSheet(angle) {
+      if (!state.activeSheetId) {
+        showToast("กรุณาเลือกแผ่นหวยก่อนหมุนภาพ", "warn");
+        return;
+      }
+      const rotLeftBtn = $("btn-rotate-left");
+      const rotRightBtn = $("btn-rotate-right");
+      if (rotLeftBtn) rotLeftBtn.disabled = true;
+      if (rotRightBtn) rotRightBtn.disabled = true;
+      try {
+        const updated = await apiFetch(`/api/sheets/${state.activeSheetId}/rotate`, {
+          method: "POST",
+          body: JSON.stringify({ angle }),
+        });
+        state.activeSheet = updated;
+        if (state.mapper) {
+          state.mapper.setGridData(null);
+        }
+        $("grid-status-text").textContent = "";
+        if (updated.preview_url && state.mapper) {
+          const basePreviewUrl = String(updated.preview_url).split("?")[0];
+          await state.mapper.loadImage(`${basePreviewUrl}?t=${Date.now()}`);
+        }
+        showToast(
+          angle === 270
+            ? "หมุนภาพซ้าย 90° เรียบร้อยแล้ว (กรุณาตรวจจับตารางใหม่)"
+            : "หมุนภาพขวา 90° เรียบร้อยแล้ว (กรุณาตรวจจับตารางใหม่)",
+          "ok"
+        );
+        refreshSheets();
+      } catch (err) {
+        showToast(`หมุนภาพไม่สำเร็จ: ${err.message}`, "err");
+      } finally {
+        if (rotLeftBtn) rotLeftBtn.disabled = false;
+        if (rotRightBtn) rotRightBtn.disabled = false;
+      }
+    }
+    const rotLeftBtn = $("btn-rotate-left");
+    if (rotLeftBtn) {
+      rotLeftBtn.addEventListener("click", () => rotateActiveSheet(270));
+    }
+    const rotRightBtn = $("btn-rotate-right");
+    if (rotRightBtn) {
+      rotRightBtn.addEventListener("click", () => rotateActiveSheet(90));
+    }
 
     // Save Metadata
     $("btn-mapper-save-meta").addEventListener("click", async () => {
@@ -2675,12 +2772,14 @@
       $("win-bottom2").value = "";
       $("restricted-tbody").innerHTML = '<tr><td colspan="5" class="empty-cell">เลือกงวดด้านบนเพื่อดูเลขอั้น</td></tr>';
       renderDrawSummary(null);
+      renderDrawExposure(null);
       return;
     }
     try {
-      const [detail, summary] = await Promise.all([
+      const [detail, summary, exposure] = await Promise.all([
         apiFetch(`/api/draws/${drawId}`),
         apiFetch(`/api/draws/${drawId}/summary`),
+        apiFetch(`/api/draws/${drawId}/exposure`),
       ]);
       state.selectedDrawDetail = detail;
       const st = $("settings-draw-status");
@@ -2691,9 +2790,79 @@
       $("win-bottom2").value = detail.prize_bottom_2 || "";
       renderRestrictedTable(detail.restricted_numbers || []);
       renderDrawSummary(summary);
+      renderDrawExposure(exposure);
     } catch (err) {
       showToast(`โหลดข้อมูลงวดไม่สำเร็จ: ${err.message}`, "err");
     }
+  }
+
+  function renderDrawExposure(exposure) {
+    if (exposure !== undefined) {
+      state.selectedDrawExposure = exposure || null;
+    }
+    const data = state.selectedDrawExposure;
+    const tbody = $("draw-exposure-tbody");
+    const countEl = $("exposure-count-summary");
+    if (!tbody) return;
+
+    if (!data || !data.draw) {
+      if (countEl) countEl.textContent = "0 เลข";
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">เลือกงวดด้านบนเพื่อดูยอดรวมแยกตามเลข</td></tr>';
+      return;
+    }
+
+    const catSel = $("exposure-category-filter");
+    const searchEl = $("exposure-search-input");
+    const catFilter = catSel ? catSel.value : "";
+    const query = searchEl ? searchEl.value.trim() : "";
+
+    const allItems = Array.isArray(data.items) ? data.items : [];
+    const filtered = allItems.filter((it) => {
+      if (catFilter && it.category !== catFilter) return false;
+      if (query && !String(it.number || "").includes(query)) return false;
+      return true;
+    });
+
+    if (countEl) {
+      const totalAllTxt = fmtNumberStr(data.total_bet_all || "0");
+      countEl.textContent =
+        catFilter || query
+          ? `แสดง ${filtered.length}/${allItems.length} เลข • ยอดแทงรวม ${totalAllTxt}`
+          : `${allItems.length} เลข • ยอดแทงรวม ${totalAllTxt}`;
+    }
+
+    if (!allItems.length) {
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">ยังไม่มีรายการเลขที่ยืนยันในงวดนี้</td></tr>';
+      return;
+    }
+    if (!filtered.length) {
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">ไม่พบตัวเลขตามเงื่อนไขที่กรอง</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = filtered
+      .map((it, idx) => {
+        const isHighRisk = idx < 3 && toCents(it.potential_payout) > 0n;
+        const customersTxt = Array.isArray(it.customers) && it.customers.length
+          ? it.customers.join(", ")
+          : "-";
+        const restBadge = it.is_restricted
+          ? '<span class="badge-restricted">เลขอั้น</span>'
+          : '<span class="muted-text">-</span>';
+        return `
+          <tr class="${isHighRisk ? "risk-row-high" : ""}">
+            <td><span class="risk-rank">${idx + 1}</span></td>
+            <td><span class="cat-pill" style="background:${catColor(it.category)}">${esc(it.category)}</span></td>
+            <td class="mono-input"><strong>${esc(it.number)}</strong></td>
+            <td class="num">${esc(it.sheet_count)}</td>
+            <td class="muted-text">${esc(customersTxt)}</td>
+            <td class="num">${fmtNumberStr(it.total_bet)}</td>
+            <td class="num">${fmtNumberStr(it.payout_rate)}</td>
+            <td>${restBadge}</td>
+            <td class="num ${isHighRisk ? "risk-payout-high" : ""}"><strong>${fmtNumberStr(it.potential_payout)}</strong></td>
+          </tr>`;
+      })
+      .join("");
   }
 
   function formatDrawSummaryForLine(summary) {
@@ -3071,6 +3240,41 @@
     $("btn-refresh-draw-summary").addEventListener("click", () => {
       if (state.selectedDrawId) loadSelectedDrawDetail(state.selectedDrawId);
     });
+
+    const expCatFilter = $("exposure-category-filter");
+    if (expCatFilter) {
+      expCatFilter.addEventListener("change", () => renderDrawExposure());
+    }
+    const expSearchInput = $("exposure-search-input");
+    if (expSearchInput) {
+      expSearchInput.addEventListener("input", () => renderDrawExposure());
+    }
+
+    const cleanupCropsBtn = $("btn-cleanup-crops");
+    if (cleanupCropsBtn) {
+      cleanupCropsBtn.addEventListener("click", async () => {
+        const statusEl = $("system-maint-status");
+        const origText = cleanupCropsBtn.textContent;
+        cleanupCropsBtn.disabled = true;
+        cleanupCropsBtn.textContent = "กำลังล้างไฟล์...";
+        try {
+          const res = await apiFetch("/api/system/cleanup-crops", { method: "POST" });
+          const freedBytes = Number(res.freed_bytes || 0);
+          const freedLabel =
+            freedBytes >= 1024 * 1024
+              ? `${(freedBytes / (1024 * 1024)).toFixed(2)} MB`
+              : `${(freedBytes / 1024).toFixed(1)} KB`;
+          const msg = `ล้างไฟล์ครอปเก่าแล้ว ${res.removed_files} ไฟล์ (คืนพื้นที่ ${freedLabel})`;
+          if (statusEl) statusEl.textContent = msg;
+          showToast(msg, "ok");
+        } catch (err) {
+          showToast(`ล้างไฟล์ครอปไม่สำเร็จ: ${err.message}`, "err");
+        } finally {
+          cleanupCropsBtn.disabled = false;
+          cleanupCropsBtn.textContent = origText;
+        }
+      });
+    }
 
     // P0-2: 1-Click Batch Calculate All Sheets in Selected Draw
     const batchCalcBtns = Array.from(document.querySelectorAll("[data-batch-calc-draw]"));
