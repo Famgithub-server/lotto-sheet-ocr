@@ -290,7 +290,12 @@ class OllamaVLMEngine(OCREngine):
             "images": images_b64,
             "stream": False,
             "keep_alive": "15m",
-            "options": {"temperature": 0, "num_predict": 512},
+            "options": {
+                "temperature": 0,
+                "num_predict": 384,
+                "num_ctx": 2048,
+                "num_gpu": 99,
+            },
         }
         try:
             with httpx.Client(timeout=self.timeout) as client:
@@ -366,10 +371,25 @@ class OllamaVLMEngine(OCREngine):
                 OCRResult(text=price, raw_text=raw_price, confidence=Decimal("0.9000") if price else Decimal("0")),
             )
         except Exception:
-            # Fallback to separate calls if JSON formatting slipped
+            # Never trigger slow double-fallback recognize_digits() calls on JSON error;
+            # extract any digits via regex so a single row stays at exactly 1 VLM call.
+            num_match = re.search(r'"?(?:number|n)"?\s*:\s*"?([0-9๐-๙]*)"?', raw, re.IGNORECASE)
+            price_match = re.search(r'"?(?:price|p)"?\s*:\s*"?([0-9๐-๙]*)"?', raw, re.IGNORECASE)
+            raw_num = num_match.group(1) if num_match else ""
+            raw_price = price_match.group(1) if price_match else ""
+            num = clean_digits(raw_num)
+            price = clean_digits(raw_price)
             return (
-                self.recognize_digits(number_crop_path),
-                self.recognize_digits(price_crop_path),
+                OCRResult(
+                    text=num,
+                    raw_text=raw_num or raw,
+                    confidence=Decimal("0.6000") if num else Decimal("0"),
+                ),
+                OCRResult(
+                    text=price,
+                    raw_text=raw_price or raw,
+                    confidence=Decimal("0.6000") if price else Decimal("0"),
+                ),
             )
 
     def recognize_zone_strip(
@@ -541,6 +561,59 @@ def get_ocr_engine(name: str, **kwargs: Any) -> OCREngine:
     if key == "mock":
         return MockOCREngine(**kwargs)
     raise ValueError(f"Unknown OCR engine: {name!r}. Supported: rapidocr, hybrid, ollama, mock.")
+
+
+def get_ollama_runtime_status(base_url: str = OLLAMA_BASE_URL) -> dict[str, Any]:
+    """Query Ollama ``/api/ps`` to check whether a model is currently loaded on GPU/VRAM."""
+    empty: dict[str, Any] = {
+        "loaded": False,
+        "model": None,
+        "vram_mb": 0,
+        "ram_mb": 0,
+        "on_gpu": False,
+    }
+    url = f"{base_url.rstrip('/')}/api/ps"
+    try:
+        with httpx.Client(timeout=1.5) as client:
+            resp = client.get(url)
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception:
+        return empty
+
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, list) or not models:
+        return empty
+
+    # Prefer the configured OLLAMA_MODEL if multiple models are resident
+    chosen = next(
+        (
+            m
+            for m in models
+            if isinstance(m, dict)
+            and (m.get("name") == OLLAMA_MODEL or m.get("model") == OLLAMA_MODEL)
+        ),
+        models[0] if isinstance(models[0], dict) else None,
+    )
+    if not chosen:
+        return empty
+
+    try:
+        size_bytes = int(chosen.get("size") or 0)
+        vram_bytes = int(chosen.get("size_vram") or 0)
+    except (TypeError, ValueError):
+        size_bytes = 0
+        vram_bytes = 0
+
+    ram_bytes = max(0, size_bytes - vram_bytes)
+    model_name = chosen.get("name") or chosen.get("model")
+    return {
+        "loaded": True,
+        "model": str(model_name) if model_name else None,
+        "vram_mb": int(round(vram_bytes / (1024 * 1024))),
+        "ram_mb": int(round(ram_bytes / (1024 * 1024))),
+        "on_gpu": vram_bytes > 0,
+    }
 
 
 def list_ocr_engines() -> list[dict[str, Any]]:

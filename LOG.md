@@ -342,3 +342,39 @@
      - Bumped static asset URLs to `?v=7` and updated `test_frontend_static_assets_served` to assert `?v=7`, `calc-step-1`, `calc-step-4`, and `calc-verdict-banner`.
 - **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**24 passed, 0 failed**, `2.53s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` review and GitHub push.
+
+---
+
+## 2026-12-31 — Session 1 (Critical GTX 1650 GPU Offload & Hybrid Row-Loop Fix)
+
+- **Active Model:** Gemini Neon (Medium) *(Performance Diagnostics)*
+- **Root Cause Observed on User's GTX 1650 4 GB Windows PC:**
+  1. `qwen2.5vl:3b` with default Ollama `num_ctx` (32K) overflows 4 GB VRAM (especially with Windows desktop VRAM overhead), causing Ollama to fall back to CPU (~30s/call, 0% GPU utilization).
+  2. `HybridLocalOCREngine` was calling `Ollama.recognize_zone_pair()` **row-by-row** (18+ sequential calls on Zone 1 = 140s+ elapsed, ~812s ETA!), and falling back to 2 extra calls on JSON error.
+- **Fix Delegated to `Gemini Helium (High)`:**
+  1. Force `num_ctx: 2048`, `num_gpu: 99`, `num_predict: 384`, `temperature: 0` in `OllamaVLMEngine._call_generate()` so `qwen2.5vl:3b` fits 100% inside GTX 1650 4 GB VRAM (~2.4 GB total).
+  2. Refactor `hybrid` mode in `_execute_sheet_ocr()` to make **at most 1 `recognize_zone_strip()` call per zone** (never row-by-row!), filling only uncertain/low-confidence RapidOCR rows from that single strip response.
+  3. Add Cancel OCR endpoint (`POST /api/sheets/{id}/ocr/cancel`) + UI Cancel button + live GPU/VRAM status check via Ollama `/api/ps`.
+
+---
+
+## 2026-12-31 — Session 1 (GTX 1650 GPU Offload, Single-Strip Hybrid & Cancel OCR Complete)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Changes:**
+  1. **Forced GTX 1650 4 GB VRAM Offload & Runtime Telemetry (`backend/ocr_engine.py`, `backend/app.py`):**
+     - Updated `OllamaVLMEngine._call_generate()` `"options"` to `{"temperature": 0, "num_predict": 384, "num_ctx": 2048, "num_gpu": 99}` (keeping `"keep_alive": "15m"`) so `qwen2.5vl:3b` fits inside 4 GB VRAM instead of overflowing KV cache to CPU.
+     - Removed the slow double-fallback (`recognize_digits(num)` + `recognize_digits(price)`) on JSON parse errors in `OllamaVLMEngine.recognize_zone_pair()`, replacing it with regex digit extraction / empty fallback so a single row never triggers 3 sequential VLM calls.
+     - Added `get_ollama_runtime_status(base_url)` querying `GET {base_url}/api/ps` (1.5s timeout) returning `{"loaded", "model", "vram_mb", "ram_mb", "on_gpu"}` (gracefully defaulting to unloaded on errors/timeouts), exposed as `"ollama_runtime"` in `GET /api/system/info`.
+  2. **Eliminated Row-by-Row Ollama Calls in `hybrid` Mode (`backend/app.py`):**
+     - Refactored `hybrid` execution in `_execute_sheet_ocr()` to: (1) run `RapidOCREngine` across all `sliced_rows` in the zone first, (2) find uncertain row indices via `HybridLocalOCREngine.needs_vlm_fallback()`, and (3) if any rows fail, make **at most 1** `save_zone_strip()` + `engine.ollama.recognize_zone_strip(..., expected_rows=len(sliced_rows), expected_digits=expected_digits)` call for the entire zone, replacing only uncertain rows while keeping confident RapidOCR results. When all rows pass RapidOCR, 0 VLM calls are made. Never calls `engine.ollama.recognize_zone_pair()` in a loop.
+  3. **Cancel OCR Support & Live GPU Badge (`backend/app.py`, `frontend/` — Cache-Busted to `?v=8`):**
+     - Added `_OCRCancelledError`, `cancel_check` parameter in `_execute_sheet_ocr()` (checked between zones and right before `hybrid` VLM strip calls), `cancel_requested` tracking on `app.state.ocr_jobs[sheet_id]`, and `POST /api/sheets/{sheet_id}/ocr/cancel`. Background jobs exit cleanly with `status = "cancelled"` and `eta_seconds = None`.
+     - `frontend/index.html`: Bumped static asset URLs to `?v=8`, added `#pill-ollama-gpu` badge in top status bar, and added compact red `#btn-cancel-ocr` button inside `#ocr-progress-card`.
+     - `frontend/app.js` & `frontend/styles.css`: Wired `#btn-cancel-ocr` to `POST /api/sheets/{id}/ocr/cancel`, handled `cancel_requested` and `cancelled` states in progress UI/polling, styled `.ocr-progress-actions`, and added `updateOllamaGpuBadge()` / `refreshOllamaGpuBadge()` showing 100% GPU (green), partial GPU/RAM (amber), or CPU-only (red) states with lightweight checks when loading system info and during/after `ollama`/`hybrid` OCR jobs.
+  4. **Tests (`tests/test_api_and_image.py`):**
+     - Updated `test_frontend_static_assets_served` for `?v=8`, `btn-cancel-ocr`, and `pill-ollama-gpu`.
+     - Updated `test_ollama_zone_strip_compact_json_and_hybrid_fallback` to verify `num_predict: 384`, `num_ctx: 2048`, and `num_gpu: 99`.
+     - Added `test_ollama_pair_no_double_fallback_and_runtime_status` and `test_hybrid_mode_uses_at_most_one_strip_per_zone_and_cancel_ocr` (verifying 1 strip call when multiple rows fail, selective row replacement, 0 strip calls when all pass, 0 `ollama.recognize_zone_pair()` calls, `/api/system/info` `"ollama_runtime"`, and clean `POST /api/sheets/{id}/ocr/cancel`).
+- **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**26 passed, 0 failed**, `2.65s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` review and GitHub push.

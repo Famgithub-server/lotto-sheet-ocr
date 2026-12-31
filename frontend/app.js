@@ -59,6 +59,8 @@
     isCalculating: false,
     lastOfflineToastAt: 0,
     ocrPollTimer: null,
+    ocrGpuCheckTimer: null,
+    activeOcrSheetId: null,
     kpiAnimRafId: null,
   };
 
@@ -252,6 +254,43 @@
     }
   }
 
+  function updateOllamaGpuBadge(rt) {
+    const gpuPill = $("pill-ollama-gpu");
+    if (!gpuPill) return;
+    if (!rt || !rt.loaded) {
+      gpuPill.classList.add("hidden");
+      gpuPill.textContent = "GPU: -";
+      gpuPill.className = "status-pill status-neutral hidden";
+      gpuPill.title = "ยังไม่มีโมเดล Ollama โหลดอยู่ในหน่วยความจำ";
+      return;
+    }
+    const model = rt.model || "ollama";
+    const vramMb = Number(rt.vram_mb || 0);
+    const ramMb = Number(rt.ram_mb || 0);
+    if (rt.on_gpu && ramMb === 0) {
+      gpuPill.textContent = `GPU 100%: ${vramMb} MB`;
+      gpuPill.className = "status-pill status-ok";
+    } else if (rt.on_gpu) {
+      gpuPill.textContent = `GPU ${vramMb} / RAM ${ramMb} MB`;
+      gpuPill.className = "status-pill status-warn";
+    } else {
+      gpuPill.textContent = `CPU only: ${ramMb} MB`;
+      gpuPill.className = "status-pill status-err";
+    }
+    gpuPill.title = `โมเดลที่โหลดอยู่: ${model}\nVRAM: ${vramMb} MB | RAM: ${ramMb} MB`;
+  }
+
+  async function refreshOllamaGpuBadge() {
+    try {
+      const info = await apiFetch("/api/system/info");
+      if (info && info.ollama_runtime) {
+        updateOllamaGpuBadge(info.ollama_runtime);
+      }
+    } catch (_err) {
+      // Silently skip background badge refresh errors
+    }
+  }
+
   async function loadSystemInfo() {
     try {
       const info = await apiFetch("/api/system/info");
@@ -260,6 +299,8 @@
       const lanPill = $("pill-lan-url");
       lanPill.textContent = `LAN: ${info.lan_url}`;
       lanPill.className = "status-pill status-ok";
+
+      updateOllamaGpuBadge(info.ollama_runtime);
 
       const engines = info.ocr_engines || [];
       const avail = engines.filter((e) => e.available && e.name !== "mock");
@@ -880,6 +921,10 @@
         clearInterval(state.ocrPollTimer);
         state.ocrPollTimer = null;
       }
+      if (state.ocrGpuCheckTimer) {
+        clearTimeout(state.ocrGpuCheckTimer);
+        state.ocrGpuCheckTimer = null;
+      }
     }
 
     function updateOcrProgressUI(status) {
@@ -889,6 +934,7 @@
       const fillEl = $("ocr-progress-fill");
       const elapsedEl = $("ocr-progress-elapsed");
       const etaEl = $("ocr-progress-eta");
+      const cancelBtn = $("btn-cancel-ocr");
       card.classList.remove("hidden");
 
       const doneZ = Number(status.done_zones || 0);
@@ -899,6 +945,10 @@
 
       if (status.status === "done") {
         zoneEl.textContent = `อ่านครบ ${totalZ}/${totalZ} โซนเรียบร้อยแล้ว!`;
+      } else if (status.status === "cancelled") {
+        zoneEl.textContent = "ยกเลิกการอ่านเลขแล้ว";
+      } else if (status.cancel_requested) {
+        zoneEl.textContent = "กำลังยกเลิกหลังจบโซนปัจจุบัน...";
       } else if (totalZ > 0) {
         zoneEl.textContent = `กำลังอ่านโซน ${curZ}/${totalZ}${label}`;
       } else {
@@ -913,12 +963,41 @@
 
       if (status.status === "done") {
         etaEl.textContent = "เสร็จสิ้น";
+      } else if (status.status === "cancelled") {
+        etaEl.textContent = "ยกเลิกแล้ว";
+      } else if (status.cancel_requested) {
+        etaEl.textContent = "กำลังหยุดงาน...";
       } else if (status.eta_seconds !== null && status.eta_seconds !== undefined && Number.isFinite(Number(status.eta_seconds))) {
         const etaRounded = Math.max(1, Math.round(Number(status.eta_seconds)));
         etaEl.textContent = `เหลืออีกประมาณ ~${etaRounded} วินาที`;
       } else {
         etaEl.textContent = "กำลังประเมินเวลา...";
       }
+
+      if (cancelBtn) {
+        const canCancel = status.status === "running" && !status.cancel_requested;
+        cancelBtn.disabled = !canCancel;
+        cancelBtn.textContent = status.cancel_requested ? "กำลังยกเลิก..." : "ยกเลิก (Cancel)";
+        cancelBtn.classList.toggle("hidden", status.status !== "running");
+      }
+    }
+
+    const cancelOcrBtn = $("btn-cancel-ocr");
+    if (cancelOcrBtn) {
+      cancelOcrBtn.addEventListener("click", async () => {
+        const sid = state.activeOcrSheetId || state.activeSheetId;
+        if (!sid) return;
+        cancelOcrBtn.disabled = true;
+        cancelOcrBtn.textContent = "กำลังยกเลิก...";
+        try {
+          await apiFetch(`/api/sheets/${sid}/ocr/cancel`, { method: "POST" });
+          showToast("ส่งคำสั่งยกเลิกแล้ว — กำลังหยุดหลังจบโซนปัจจุบัน", "info");
+        } catch (err) {
+          cancelOcrBtn.disabled = false;
+          cancelOcrBtn.textContent = "ยกเลิก (Cancel)";
+          showToast(`ยกเลิกไม่สำเร็จ: ${err.message}`, "err");
+        }
+      });
     }
 
     // Save Zones & Run OCR (Async Background Job with Live Progress & ETA)
@@ -931,14 +1010,20 @@
       const progressCard = $("ocr-progress-card");
       const origHtml = btn.innerHTML;
       const targetSheetId = state.activeSheetId;
+      state.activeOcrSheetId = targetSheetId;
       btn.disabled = true;
       btn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>กำลังบันทึก &amp; อ่านเลข...</span>';
       stopOcrPolling();
 
       const resetBtn = () => {
         stopOcrPolling();
+        state.activeOcrSheetId = null;
         btn.disabled = false;
         btn.innerHTML = origHtml;
+        if (cancelOcrBtn) {
+          cancelOcrBtn.disabled = false;
+          cancelOcrBtn.textContent = "ยกเลิก (Cancel)";
+        }
       };
 
       try {
@@ -952,6 +1037,7 @@
 
         updateOcrProgressUI({
           status: "running",
+          cancel_requested: false,
           done_zones: 0,
           total_zones: startRes.total_zones || state.activeZones.length,
           current_zone_label: "",
@@ -959,6 +1045,10 @@
           elapsed_seconds: 0,
           eta_seconds: null,
         });
+
+        if (engine === "ollama" || engine === "hybrid") {
+          state.ocrGpuCheckTimer = setTimeout(refreshOllamaGpuBadge, 2500);
+        }
 
         const pollOnce = async () => {
           try {
@@ -982,10 +1072,17 @@
               renderVerifyTab();
               switchTab("verify");
               refreshSheets();
+              if (engine === "ollama" || engine === "hybrid") refreshOllamaGpuBadge();
+            } else if (st.status === "cancelled") {
+              resetBtn();
+              setTimeout(() => progressCard.classList.add("hidden"), 600);
+              showToast("ยกเลิกการอ่านเลขเรียบร้อยแล้ว", "warn", 4000);
+              if (engine === "ollama" || engine === "hybrid") refreshOllamaGpuBadge();
             } else if (st.status === "error") {
               resetBtn();
               progressCard.classList.add("hidden");
               showToast(`รัน OCR ไม่สำเร็จ: ${st.error || "Unknown error"}`, "err", 6000);
+              if (engine === "ollama" || engine === "hybrid") refreshOllamaGpuBadge();
             }
           } catch (pollErr) {
             resetBtn();

@@ -43,8 +43,13 @@ from .ocr_engine import (
     OCREngineUnavailableError,
     OCRResult,
     get_ocr_engine,
+    get_ollama_runtime_status,
     list_ocr_engines,
 )
+
+
+class _OCRCancelledError(Exception):
+    """Internal control-flow signal raised when a running OCR job is cancelled."""
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +255,7 @@ def _execute_sheet_ocr(
     ink_threshold: float = 0.008,
     progress_cb: Callable[[int, int, str, int, int], None] | None = None,
     only_zone_id: int | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Shared OCR execution helper for sync, background-job, and single-zone OCR."""
     sheet = db.get_sheet(sheet_id)
@@ -306,6 +312,9 @@ def _execute_sheet_ocr(
 
     try:
         for z_idx, (z, sliced_rows) in enumerate(zone_slices):
+            if cancel_check is not None and cancel_check():
+                raise _OCRCancelledError()
+
             z_label = z.get("label") or z.get("category") or f"โซน {z_idx + 1}"
             _, cfg = resolve_category_rule(z["category"], rules_map)
             expected_digits = int(cfg["digits"]) if cfg and cfg.get("digits") else None
@@ -343,19 +352,64 @@ def _execute_sheet_ocr(
                     new_entries.append(entry_dict)
                     zone_raw_rows.append(raw_row)
                     done_rows += 1
+            elif engine.name == "hybrid" and isinstance(engine, HybridLocalOCREngine) and sliced_rows:
+                # Step 1: Fast RapidOCR pass on all rows in the zone (< 0.3s)
+                rapid_pairs: list[tuple[OCRResult, OCRResult]] = []
+                for row in sliced_rows:
+                    rapid_pairs.append(
+                        engine.rapid.recognize_zone_pair(
+                            row["number_crop_path"],
+                            row["price_crop_path"],
+                        )
+                    )
+
+                # Step 2: Identify uncertain row indices requiring VLM fallback
+                uncertain_indices: set[int] = {
+                    r_idx
+                    for r_idx, (num_res, price_res) in enumerate(rapid_pairs)
+                    if engine.needs_vlm_fallback(
+                        num_res, price_res, expected_digits=expected_digits
+                    )
+                }
+
+                # Step 3: If ANY rows failed RapidOCR, make EXACTLY ONE whole-zone VLM strip call
+                strip_rows_hybrid: list[Any] = []
+                if uncertain_indices:
+                    if cancel_check is not None and cancel_check():
+                        raise _OCRCancelledError()
+                    strip_path = config.CROPS_DIR / f"sheet_{sheet_id}" / f"zone_{z['id']}_strip.jpg"
+                    save_zone_strip(img_path, z, strip_path, max_width=480)
+                    strip_rows_hybrid = engine.ollama.recognize_zone_strip(
+                        strip_path,
+                        expected_rows=len(sliced_rows),
+                        expected_digits=expected_digits,
+                    )
+
+                # Only replace uncertain rows with VLM strip output; keep confident RapidOCR rows
+                for r_idx, row in enumerate(sliced_rows):
+                    num_res, price_res = rapid_pairs[r_idx]
+                    if r_idx in uncertain_indices and r_idx < len(strip_rows_hybrid):
+                        sr = strip_rows_hybrid[r_idx]
+                        num_res = OCRResult(
+                            text=sr.number,
+                            raw_text=sr.raw_number,
+                            confidence=sr.confidence if sr.number else Decimal("0"),
+                        )
+                        price_res = OCRResult(
+                            text=sr.price,
+                            raw_text=sr.raw_price,
+                            confidence=sr.confidence if sr.price else Decimal("0"),
+                        )
+                    entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
+                    new_entries.append(entry_dict)
+                    zone_raw_rows.append(raw_row)
+                    done_rows += 1
             else:
                 for row in sliced_rows:
-                    if isinstance(engine, HybridLocalOCREngine):
-                        num_res, price_res = engine.recognize_zone_pair(
-                            row["number_crop_path"],
-                            row["price_crop_path"],
-                            expected_digits=expected_digits,
-                        )
-                    else:
-                        num_res, price_res = engine.recognize_zone_pair(
-                            row["number_crop_path"],
-                            row["price_crop_path"],
-                        )
+                    num_res, price_res = engine.recognize_zone_pair(
+                        row["number_crop_path"],
+                        row["price_crop_path"],
+                    )
                     entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
                     new_entries.append(entry_dict)
                     zone_raw_rows.append(raw_row)
@@ -510,6 +564,7 @@ def create_app(
             "default_ocr_engine": config.DEFAULT_OCR_ENGINE,
             "ollama_url": config.OLLAMA_BASE_URL,
             "ollama_model": config.OLLAMA_MODEL,
+            "ollama_runtime": get_ollama_runtime_status(config.OLLAMA_BASE_URL),
             "ocr_engines": list_ocr_engines(),
             "default_rule_set_id": default_rule["id"] if default_rule else None,
             "directories": {
@@ -981,6 +1036,7 @@ def create_app(
             app.state.ocr_jobs[sheet_id] = {
                 "job_id": job_id,
                 "status": "running",
+                "cancel_requested": False,
                 "done_zones": 0,
                 "total_zones": len(zones),
                 "done_rows": 0,
@@ -992,6 +1048,13 @@ def create_app(
                 "error": None,
                 "result": None,
             }
+
+        def _cancel_check() -> bool:
+            with app.state.ocr_jobs_lock:
+                job = app.state.ocr_jobs.get(sheet_id)
+                if not job or job.get("job_id") != job_id:
+                    return True
+                return bool(job.get("cancel_requested", False))
 
         def _progress_cb(
             done_zones: int, total_zones: int, zone_label: str, done_rows: int, total_rows: int
@@ -1019,15 +1082,28 @@ def create_app(
                     skip_blank=payload.skip_blank,
                     ink_threshold=payload.ink_threshold,
                     progress_cb=_progress_cb,
+                    cancel_check=_cancel_check,
                 )
                 with app.state.ocr_jobs_lock:
                     job = app.state.ocr_jobs.get(sheet_id)
                     if job and job.get("job_id") == job_id:
-                        job["status"] = "done"
-                        job["done_zones"] = job["total_zones"]
-                        job["percent"] = 100
+                        if job.get("cancel_requested"):
+                            job["status"] = "cancelled"
+                            job["finished_at"] = time.monotonic()
+                            job["error"] = None
+                        else:
+                            job["status"] = "done"
+                            job["done_zones"] = job["total_zones"]
+                            job["percent"] = 100
+                            job["finished_at"] = time.monotonic()
+                            job["result"] = result
+            except _OCRCancelledError:
+                with app.state.ocr_jobs_lock:
+                    job = app.state.ocr_jobs.get(sheet_id)
+                    if job and job.get("job_id") == job_id:
+                        job["status"] = "cancelled"
                         job["finished_at"] = time.monotonic()
-                        job["result"] = result
+                        job["error"] = None
             except HTTPException as exc:
                 with app.state.ocr_jobs_lock:
                     job = app.state.ocr_jobs.get(sheet_id)
@@ -1047,6 +1123,27 @@ def create_app(
         thread.start()
         return {"job_id": job_id, "status": "running", "total_zones": len(zones)}
 
+    @app.post("/api/sheets/{sheet_id}/ocr/cancel")
+    def cancel_sheet_ocr(sheet_id: int) -> dict[str, Any]:
+        with app.state.ocr_jobs_lock:
+            job = app.state.ocr_jobs.get(sheet_id)
+            if not job:
+                return {"sheet_id": sheet_id, "status": "idle", "cancelled": False}
+            if job.get("status") != "running":
+                return {
+                    "sheet_id": sheet_id,
+                    "job_id": job.get("job_id"),
+                    "status": job.get("status"),
+                    "cancelled": False,
+                }
+            job["cancel_requested"] = True
+            return {
+                "sheet_id": sheet_id,
+                "job_id": job.get("job_id"),
+                "status": "cancelling",
+                "cancelled": True,
+            }
+
     @app.get("/api/sheets/{sheet_id}/ocr/status")
     def get_sheet_ocr_status(sheet_id: int) -> dict[str, Any]:
         with app.state.ocr_jobs_lock:
@@ -1054,6 +1151,7 @@ def create_app(
             if not job:
                 return {
                     "status": "idle",
+                    "cancel_requested": False,
                     "done_zones": 0,
                     "total_zones": 0,
                     "current_zone_label": "",
@@ -1083,6 +1181,7 @@ def create_app(
             return {
                 "job_id": job["job_id"],
                 "status": status,
+                "cancel_requested": bool(job.get("cancel_requested", False)),
                 "done_zones": done_zones,
                 "total_zones": total_zones,
                 "current_zone_label": job["current_zone_label"],

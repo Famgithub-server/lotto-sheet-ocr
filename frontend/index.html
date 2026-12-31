@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ระบบอ่านโพยหวย &amp; คำนวณยอด (Lotto Sheet OCR)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=7">
+  <link rel="stylesheet" href="/static/styles.css?v=8">
 </head>
 <body>
   <!-- Top Navigation Bar -->
@@ -22,6 +22,7 @@
         ประวัติ Log
       </button>
       <span class="status-pill status-neutral" id="pill-lan-url" title="LAN URL สำหรับเปิดจากโน้ตบุ๊ก">LAN: กำลังโหลด...</span>
+      <span class="status-pill status-neutral hidden" id="pill-ollama-gpu" title="สถานะ GPU/VRAM ของ Ollama">GPU: -</span>
       <span class="status-pill status-neutral" id="pill-ocr-status" title="สถานะเครื่องมือ OCR">OCR: กำลังตรวจสอบ...</span>
     </div>
   </header>
@@ -291,6 +292,9 @@
                 <div class="ocr-progress-meta">
                   <span id="ocr-progress-elapsed">ผ่านไป 0.0 วิ</span>
                   <span id="ocr-progress-eta">กำลังประเมินเวลา...</span>
+                </div>
+                <div class="ocr-progress-actions">
+                  <button type="button" class="btn btn-danger btn-xs" id="btn-cancel-ocr">ยกเลิก (Cancel)</button>
                 </div>
               </div>
             </div>
@@ -772,7 +776,7 @@
     </div>
   </div>
 
-  <script src="/static/canvas_zones.js?v=7"></script>
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/canvas_zones.js?v=8"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>

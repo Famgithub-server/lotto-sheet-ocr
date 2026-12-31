@@ -259,14 +259,16 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css?v=7" in index_res.text
-        assert "/static/canvas_zones.js?v=7" in index_res.text
-        assert "/static/app.js?v=7" in index_res.text
+        assert "/static/styles.css?v=8" in index_res.text
+        assert "/static/canvas_zones.js?v=8" in index_res.text
+        assert "/static/app.js?v=8" in index_res.text
         assert "calc-loading-card" in index_res.text
         assert "calc-step-1" in index_res.text
         assert "calc-step-4" in index_res.text
         assert "calc-verdict-banner" in index_res.text
         assert "ocr-progress-card" in index_res.text
+        assert "btn-cancel-ocr" in index_res.text
+        assert "pill-ollama-gpu" in index_res.text
         assert "metric-grand-target-input" in index_res.text
         assert "draw-summary-card" in index_res.text
         assert "crop-zoom-modal" in index_res.text
@@ -1068,7 +1070,7 @@ def test_ollama_zone_strip_compact_json_and_hybrid_fallback(tmp_path: Path) -> N
     prompt_sent = mock_gen.call_args.args[0]
     assert "3 digits" in prompt_sent and "2 written rows" in prompt_sent
 
-    # Verify _call_generate sets keep_alive=15m and num_predict=512
+    # Verify _call_generate sets keep_alive=15m and GPU-friendly GTX 1650 options
     mock_resp = MagicMock()
     mock_resp.json.return_value = {"response": "[]"}
     mock_resp.raise_for_status.return_value = None
@@ -1080,7 +1082,12 @@ def test_ollama_zone_strip_compact_json_and_hybrid_fallback(tmp_path: Path) -> N
         eng._call_generate("hi", ["YWJj"])
     sent_payload = mock_client.post.call_args.kwargs["json"]
     assert sent_payload["keep_alive"] == "15m"
-    assert sent_payload["options"] == {"temperature": 0, "num_predict": 512}
+    assert sent_payload["options"] == {
+        "temperature": 0,
+        "num_predict": 384,
+        "num_ctx": 2048,
+        "num_gpu": 99,
+    }
 
     # 3. HybridLocalOCREngine skips Ollama on confident valid rows, calls it on weak rows
     fake_rapid = MagicMock()
@@ -1319,3 +1326,280 @@ def test_prepare_cell_suppresses_border_lines_and_api_returns_hints(
                 for h in row1["hints"]
             )
             assert any(h["type"] == "UNUSUAL_PRICE" for h in row1["hints"])
+
+
+def test_ollama_pair_no_double_fallback_and_runtime_status(tmp_path: Path) -> None:
+    """recognize_zone_pair must not trigger recognize_digits fallback; get_ollama_runtime_status handles /api/ps."""
+    from unittest.mock import MagicMock, patch
+
+    from backend.ocr_engine import OllamaVLMEngine, get_ollama_runtime_status
+
+    dummy_img = tmp_path / "dummy.png"
+    dummy_img.write_bytes(b"fake")
+
+    eng = OllamaVLMEngine(model="qwen2.5vl:3b")
+    with (
+        patch.object(eng, "_call_generate", return_value='not-json number: "123", price: "50"') as mock_gen,
+        patch.object(eng, "recognize_digits") as mock_dig,
+    ):
+        num_res, price_res = eng.recognize_zone_pair(dummy_img, dummy_img)
+    assert mock_gen.call_count == 1
+    mock_dig.assert_not_called()
+    assert num_res.text == "123"
+    assert price_res.text == "50"
+
+    # Unparseable non-JSON without digits returns empty without calling recognize_digits
+    with (
+        patch.object(eng, "_call_generate", return_value="sorry cannot read") as mock_gen2,
+        patch.object(eng, "recognize_digits") as mock_dig2,
+    ):
+        num_res2, price_res2 = eng.recognize_zone_pair(dummy_img, dummy_img)
+    assert mock_gen2.call_count == 1
+    mock_dig2.assert_not_called()
+    assert num_res2.text == ""
+    assert price_res2.text == ""
+
+    # get_ollama_runtime_status: 100% GPU
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status.return_value = None
+    mock_resp.json.return_value = {
+        "models": [
+            {
+                "name": "qwen2.5vl:3b",
+                "size": 2400 * 1024 * 1024,
+                "size_vram": 2400 * 1024 * 1024,
+            }
+        ]
+    }
+    mock_client = MagicMock()
+    mock_client.__enter__.return_value = mock_client
+    mock_client.__exit__.return_value = False
+    mock_client.get.return_value = mock_resp
+    with patch("backend.ocr_engine.httpx.Client", return_value=mock_client):
+        st_gpu = get_ollama_runtime_status("http://localhost:11434")
+    assert st_gpu == {
+        "loaded": True,
+        "model": "qwen2.5vl:3b",
+        "vram_mb": 2400,
+        "ram_mb": 0,
+        "on_gpu": True,
+    }
+
+    # get_ollama_runtime_status: unreachable Ollama fails gracefully
+    with patch("backend.ocr_engine.httpx.Client", side_effect=RuntimeError("down")):
+        st_down = get_ollama_runtime_status("http://localhost:11434")
+    assert st_down == {
+        "loaded": False,
+        "model": None,
+        "vram_mb": 0,
+        "ram_mb": 0,
+        "on_gpu": False,
+    }
+
+
+def test_hybrid_mode_uses_at_most_one_strip_per_zone_and_cancel_ocr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hybrid mode must call recognize_zone_strip at most once per zone (0 if all pass) and never loop VLM pairs."""
+    import threading
+    import time
+    from decimal import Decimal
+    from unittest.mock import patch
+
+    from backend.ocr_engine import (
+        OCRResult,
+        OllamaVLMEngine,
+        RapidOCREngine,
+        ZoneOCRRow,
+    )
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    sample_file = _create_synthetic_sheet(tmp_path / "hybrid_strip.png", num_pairs=2, num_rows=4)
+
+    with TestClient(app) as client:
+        info = client.get("/api/system/info").json()
+        assert "ollama_runtime" in info
+        assert {"loaded", "model", "vram_mb", "ram_mb", "on_gpu"}.issubset(
+            info["ollama_runtime"].keys()
+        )
+
+        with sample_file.open("rb") as fh:
+            s = client.post(
+                "/api/sheets/upload",
+                files={"file": ("hybrid_strip.png", fh, "image/png")},
+                data={"customer_name": "HybridTest", "grand_total": "300"},
+            ).json()
+        sid = s["id"]
+        pairs = client.get(f"/api/sheets/{sid}/grid").json()["column_pairs"]
+        p0, p1 = pairs[0], pairs[1]
+        client.post(
+            f"/api/sheets/{sid}/zones",
+            json={
+                "zones": [
+                    {
+                        "label": "Col1",
+                        "category": "ท้ายที่ 1",
+                        "x": p0["x"],
+                        "y": p0["y"],
+                        "w": p0["w"],
+                        "h": p0["h"],
+                        "split_ratio": p0["split_ratio"],
+                        "expected_subtotal": 300,
+                    },
+                    {
+                        "label": "Col2",
+                        "category": "ท้ายที่ 1",
+                        "x": p1["x"],
+                        "y": p1["y"],
+                        "w": p1["w"],
+                        "h": p1["h"],
+                        "split_ratio": p1["split_ratio"],
+                        "expected_subtotal": 0,
+                    },
+                ]
+            },
+        )
+
+        # Case A: BOTH rows in Col1 fail RapidOCR -> EXACTLY 1 recognize_zone_strip call, 0 ollama pair calls
+        with (
+            patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
+            patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
+            patch.object(
+                RapidOCREngine,
+                "recognize_zone_pair",
+                side_effect=[
+                    (
+                        OCRResult("12", "12", Decimal("0.50")),  # wrong length & low conf
+                        OCRResult("100", "100", Decimal("0.90")),
+                    ),
+                    (
+                        OCRResult("999", "999", Decimal("0.40")),  # low conf
+                        OCRResult("106", "106", Decimal("0.90")),  # non-multiple of 5
+                    ),
+                ],
+            ),
+            patch.object(
+                OllamaVLMEngine,
+                "recognize_zone_strip",
+                return_value=[
+                    ZoneOCRRow(0, "318", "200", "318", "200", Decimal("0.9")),
+                    ZoneOCRRow(1, "456", "100", "456", "100", Decimal("0.9")),
+                ],
+            ) as mock_strip,
+            patch.object(OllamaVLMEngine, "recognize_zone_pair") as mock_ollama_pair,
+        ):
+            res_a = client.post(f"/api/sheets/{sid}/ocr", json={"engine": "hybrid", "skip_blank": True})
+        assert res_a.status_code == 200
+        assert mock_strip.call_count == 1
+        mock_ollama_pair.assert_not_called()
+        entries_a = res_a.json()["entries"]
+        assert entries_a[0]["verified_number"] == "318" and entries_a[0]["verified_price"] == 200
+        assert entries_a[1]["verified_number"] == "456" and entries_a[1]["verified_price"] == 100
+
+        # Case B: Only row 1 fails RapidOCR -> row 0 keeps RapidOCR value, row 1 uses VLM strip
+        with (
+            patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
+            patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
+            patch.object(
+                RapidOCREngine,
+                "recognize_zone_pair",
+                side_effect=[
+                    (
+                        OCRResult("111", "111", Decimal("0.95")),  # confident & valid
+                        OCRResult("100", "100", Decimal("0.95")),
+                    ),
+                    (
+                        OCRResult("99", "99", Decimal("0.45")),  # uncertain
+                        OCRResult("100", "100", Decimal("0.90")),
+                    ),
+                ],
+            ),
+            patch.object(
+                OllamaVLMEngine,
+                "recognize_zone_strip",
+                return_value=[
+                    ZoneOCRRow(0, "888", "500", "888", "500", Decimal("0.9")),  # must NOT overwrite row 0
+                    ZoneOCRRow(1, "777", "200", "777", "200", Decimal("0.9")),
+                ],
+            ) as mock_strip_b,
+            patch.object(OllamaVLMEngine, "recognize_zone_pair") as mock_ollama_pair_b,
+        ):
+            res_b = client.post(f"/api/sheets/{sid}/ocr", json={"engine": "hybrid", "skip_blank": True})
+        assert res_b.status_code == 200
+        assert mock_strip_b.call_count == 1
+        mock_ollama_pair_b.assert_not_called()
+        entries_b = res_b.json()["entries"]
+        assert entries_b[0]["verified_number"] == "111" and entries_b[0]["verified_price"] == 100
+        assert entries_b[1]["verified_number"] == "777" and entries_b[1]["verified_price"] == 200
+
+        # Case C: ALL rows pass RapidOCR -> 0 calls to recognize_zone_strip and 0 ollama pair calls
+        with (
+            patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
+            patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
+            patch.object(
+                RapidOCREngine,
+                "recognize_zone_pair",
+                return_value=(
+                    OCRResult("123", "123", Decimal("0.95")),
+                    OCRResult("100", "100", Decimal("0.95")),
+                ),
+            ),
+            patch.object(OllamaVLMEngine, "recognize_zone_strip") as mock_strip_c,
+            patch.object(OllamaVLMEngine, "recognize_zone_pair") as mock_ollama_pair_c,
+        ):
+            res_c = client.post(f"/api/sheets/{sid}/ocr", json={"engine": "hybrid", "skip_blank": True})
+        assert res_c.status_code == 200
+        mock_strip_c.assert_not_called()
+        mock_ollama_pair_c.assert_not_called()
+
+        # Case D: POST /api/sheets/{id}/ocr/cancel stops a running job cleanly
+        idle_cancel = client.post(f"/api/sheets/{sid}/ocr/cancel").json()
+        assert idle_cancel["cancelled"] is False
+
+        entered_strip = threading.Event()
+        release_strip = threading.Event()
+
+        def slow_strip(*_args, **_kwargs):
+            entered_strip.set()
+            release_strip.wait(timeout=3.0)
+            return [
+                ZoneOCRRow(0, "123", "100", "123", "100", Decimal("0.9")),
+                ZoneOCRRow(1, "456", "100", "456", "100", Decimal("0.9")),
+            ]
+
+        with (
+            patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
+            patch.object(OllamaVLMEngine, "recognize_zone_strip", side_effect=slow_strip),
+        ):
+            start_res = client.post(
+                f"/api/sheets/{sid}/ocr/start",
+                json={"engine": "ollama", "skip_blank": True},
+            )
+            assert start_res.status_code == 200
+            assert entered_strip.wait(timeout=2.0)
+
+            cancel_res = client.post(f"/api/sheets/{sid}/ocr/cancel")
+            assert cancel_res.status_code == 200
+            assert cancel_res.json()["cancelled"] is True
+            assert cancel_res.json()["status"] == "cancelling"
+
+            release_strip.set()
+            final_st = None
+            for _ in range(50):
+                st = client.get(f"/api/sheets/{sid}/ocr/status").json()
+                if st["status"] == "cancelled":
+                    final_st = st
+                    break
+                time.sleep(0.05)
+
+        assert final_st is not None, "OCR job did not transition to cancelled"
+        assert final_st["cancel_requested"] is True
+        assert final_st["eta_seconds"] is None
