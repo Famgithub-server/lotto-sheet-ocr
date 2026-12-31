@@ -259,9 +259,11 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css?v=10" in index_res.text
-        assert "/static/canvas_zones.js?v=10" in index_res.text
-        assert "/static/app.js?v=10" in index_res.text
+        assert "/static/styles.css?v=11" in index_res.text
+        assert "/static/canvas_zones.js?v=11" in index_res.text
+        assert "/static/app.js?v=11" in index_res.text
+        assert "metric-review-count" in index_res.text
+        assert "ควรเช็กซ้ำ" in index_res.text
         assert "calc-loading-card" in index_res.text
         assert "calc-step-1" in index_res.text
         assert "calc-step-4" in index_res.text
@@ -284,7 +286,15 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         assert "Ollama qwen2.5vl:3b (ช้าบนการ์ดจอ 4GB — แนะนำใช้เฉพาะอ่านซ้ำ 1 โซน)" in app_js
         assert "mock (โหมดทดสอบ)" in app_js
         assert 'engines.find((e) => e.name === "rapidocr" && e.available)' in app_js
-        assert ".hint-pill-btn" in client.get("/static/styles.css").text
+        assert "entry-row-warn" in app_js
+        assert "data-has-warn" in app_js
+        assert "LOW_CONF_THRESHOLD = 0.88" in app_js
+        assert "ไม่ค่อยมั่นใจ" in app_js
+        styles_css = client.get("/static/styles.css").text
+        assert ".hint-pill-btn" in styles_css
+        assert ".entry-row-warn" in styles_css
+        assert ".input-warn" in styles_css
+        assert ".low-conf-badge" in styles_css
         for asset_path, expected_type in (
             ("/static/styles.css", "text/css"),
             ("/static/canvas_zones.js", "javascript"),

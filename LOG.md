@@ -504,3 +504,24 @@
      - Added `test_rapidocr_thread_safe_load_and_parallel_row_order` verifying single-init locking under 6-thread contention, exact row-order preservation when row 0 finishes slower than rows 1–3, and `[OCR] Sheet #... Zone 1 (4 rows) via rapidocr:` console output.
 - **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**30 passed, 0 failed**, `3.09s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.
+
+---
+
+## 2026-12-31 — Session 1 (Yellow Low-Confidence / Double-Check Highlights in Tab 3)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Changes (Cache-Busted to `?v=11`):**
+  1. **3-Tier Row Visual Highlighting (`frontend/app.js`, `frontend/styles.css`):**
+     - Preserved red hard-error highlighting (`row-error entry-row-error` + `3px` left `#ef4444` bar and `.input-error` / `data-has-error="1"`).
+     - Added yellow uncertain/double-check highlighting (`row-warn entry-row-warn`) on non-blank, non-error, unverified rows (and sheets not yet `VERIFIED`/`CALCULATED`) when either `0 < ocr_confidence < 0.88` (`LOW_CONF_THRESHOLD = 0.88`, showing `.low-conf-badge` `🔍 ไม่ค่อยมั่นใจ (XX%) — ลองเช็กซ้ำ`) or `entry.hints` is non-empty.
+     - Styled `.entry-row-warn` with a readable soft-amber row tint (`#fffbeb`, `#fef3c7` hover), a `3px solid #f59e0b` left bar (`border-left` + `td:first-child` inset `box-shadow` for reliable rendering under `border-collapse`), amber-tinted input borders (`.input-warn`), and amber focus ring (`.input-focus-warn`).
+     - Editing a row's number/price or clicking a 1-click hint suggestion marks `entry.is_verified = true` and immediately clears the yellow tint, `.input-warn`, `data-has-warn`, and `.low-conf-badge` on that row (and verifying/calculating the sheet clears all yellow highlights on re-render). Toggling `is_blank` also toggles the row's warning state consistently.
+  2. **Checksum Banner Pill & Upgraded `F8` Navigation (`frontend/index.html`, `frontend/app.js`):**
+     - Added `#metric-review-count` (`ควรเช็กซ้ำ N`) amber pill alongside `#metric-error-count` (`ผิด M`) and `#metric-warn-count` (`เตือน K`); updates live as rows are edited and turns green (`pill-count ok`) at `0`.
+     - Upgraded `jumpToNextError()` (`F8`) to cycle through all red error inputs (`data-has-error="1"`) first, followed by all yellow uncertain inputs (`data-has-warn="1"`), applying `.input-focus-err` or `.input-focus-warn` accordingly.
+     - Updated `#btn-next-error` label/tooltip and action-bar shortcut text to `จุดผิด/เช็กซ้ำ`.
+  3. **Cache-Busting & Tests (`frontend/index.html`, `tests/test_api_and_image.py`):**
+     - Bumped asset URLs (`styles.css`, `canvas_zones.js`, `app.js`) to `?v=11`.
+     - Updated `test_frontend_static_assets_served` to assert `?v=11`, `metric-review-count`, `ควรเช็กซ้ำ`, `entry-row-warn`, `data-has-warn`, `LOW_CONF_THRESHOLD = 0.88`, `ไม่ค่อยมั่นใจ`, `.input-warn`, and `.low-conf-badge`.
+- **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**30 passed, 0 failed**, `2.62s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.
