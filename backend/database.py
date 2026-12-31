@@ -26,6 +26,56 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+CALCULATION_RECORDS_COLUMNS = (
+    "id, batch_id, sheet_id, entry_id, draw_period_id, rule_set_id, "
+    "rule_set_snapshot_json, category, number, calculation_type, "
+    "base_amount, discount_pct, discount_amount, net_cost, "
+    "multiplier, restricted_factor, is_restricted, is_winner, "
+    "winning_match_reason, formula_text, payout_amount, calculated_at"
+)
+
+CALCULATION_RECORDS_TABLE_BODY = """(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id TEXT NOT NULL,
+    sheet_id INTEGER NOT NULL,
+    entry_id INTEGER,
+    draw_period_id INTEGER,
+    rule_set_id INTEGER,
+    rule_set_snapshot_json TEXT NOT NULL,
+    category TEXT NOT NULL,
+    number TEXT NOT NULL,
+    calculation_type TEXT NOT NULL,
+    base_amount TEXT NOT NULL,
+    discount_pct TEXT NOT NULL,
+    discount_amount TEXT NOT NULL,
+    net_cost TEXT NOT NULL,
+    multiplier TEXT NOT NULL,
+    restricted_factor TEXT NOT NULL DEFAULT '1',
+    is_restricted INTEGER NOT NULL DEFAULT 0,
+    is_winner INTEGER NOT NULL DEFAULT 0,
+    winning_match_reason TEXT NOT NULL DEFAULT '',
+    formula_text TEXT NOT NULL,
+    payout_amount TEXT NOT NULL,
+    calculated_at TEXT NOT NULL,
+    FOREIGN KEY (sheet_id) REFERENCES sheets(id) ON DELETE RESTRICT,
+    FOREIGN KEY (draw_period_id) REFERENCES draw_periods(id) ON DELETE SET NULL,
+    FOREIGN KEY (rule_set_id) REFERENCES rule_sets(id) ON DELETE SET NULL
+)"""
+
+CALCULATION_RECORDS_INDEX_AND_TRIGGERS_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_calc_sheet_batch ON calculation_records(sheet_id, batch_id);",
+    """CREATE TRIGGER IF NOT EXISTS trg_calc_records_no_update
+BEFORE UPDATE ON calculation_records
+BEGIN
+    SELECT RAISE(ABORT, 'calculation_records is immutable and cannot be updated');
+END""",
+    """CREATE TRIGGER IF NOT EXISTS trg_calc_records_no_delete
+BEFORE DELETE ON calculation_records
+BEGIN
+    SELECT RAISE(ABORT, 'calculation_records is immutable and cannot be deleted');
+END""",
+)
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS draw_periods (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -148,7 +198,6 @@ CREATE TABLE IF NOT EXISTS calculation_records (
     payout_amount TEXT NOT NULL,
     calculated_at TEXT NOT NULL,
     FOREIGN KEY (sheet_id) REFERENCES sheets(id) ON DELETE RESTRICT,
-    FOREIGN KEY (entry_id) REFERENCES sheet_entries(id) ON DELETE RESTRICT,
     FOREIGN KEY (draw_period_id) REFERENCES draw_periods(id) ON DELETE SET NULL,
     FOREIGN KEY (rule_set_id) REFERENCES rule_sets(id) ON DELETE SET NULL
 );
@@ -193,8 +242,49 @@ class Database:
         finally:
             conn.close()
 
+    def _migrate_calculation_records_fk(self) -> None:
+        """Drop legacy FK from calculation_records.entry_id to sheet_entries (idempotent).
+
+        Runs outside an active transaction so ``PRAGMA foreign_keys = OFF`` takes effect.
+        Preserves all audit rows, index, and both immutability triggers.
+        """
+        conn = sqlite3.connect(
+            str(self.db_path),
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        try:
+            fks = conn.execute("PRAGMA foreign_key_list(calculation_records)").fetchall()
+            has_entry_fk = any(str(row["table"]).lower() == "sheet_entries" for row in fks)
+            if not has_entry_fk:
+                return
+
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            try:
+                conn.execute("BEGIN;")
+                conn.execute("DROP TABLE IF EXISTS calculation_records_new;")
+                conn.execute(f"CREATE TABLE calculation_records_new {CALCULATION_RECORDS_TABLE_BODY};")
+                conn.execute(
+                    f"INSERT INTO calculation_records_new ({CALCULATION_RECORDS_COLUMNS}) "
+                    f"SELECT {CALCULATION_RECORDS_COLUMNS} FROM calculation_records;"
+                )
+                conn.execute("DROP TABLE calculation_records;")
+                conn.execute("ALTER TABLE calculation_records_new RENAME TO calculation_records;")
+                for stmt in CALCULATION_RECORDS_INDEX_AND_TRIGGERS_SQL:
+                    conn.execute(stmt)
+                conn.execute("COMMIT;")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.execute("PRAGMA foreign_keys = ON;")
+        finally:
+            conn.close()
+
     def init_db(self) -> None:
-        """Create schema and seed the default Standard Thai Lottery rule set."""
+        """Create schema, run idempotent migrations, and seed the default rule set."""
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
             existing = conn.execute(
@@ -213,6 +303,7 @@ class Database:
                         utc_now_iso(),
                     ),
                 )
+        self._migrate_calculation_records_fk()
 
     # ------------------------------------------------------------------
     # Draw Periods & Restricted Numbers (เลขอั้น)

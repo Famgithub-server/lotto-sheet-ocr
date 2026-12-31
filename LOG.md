@@ -165,3 +165,21 @@
   3. **`scripts/install_ollama_gpu.bat`:** Added 1-click optional helper invoking `update_and_start.ps1 -InstallOllama -SkipUpdate -CheckOnly`.
   4. **`README.md`:** Updated Windows Desktop Quick Start to document the 1-click turnkey bootstrap/auto-update flow, offline-safe behavior, launcher switches, and optional Ollama helper.
 - **Verification:** Checked PowerShell 5.1 syntax/compatibility rules (no PS 7+ operators, no `Join-Path` 3-arg calls, safe native stderr handling, ASCII-only output) and ran `.venv/bin/pytest -v`.
+
+---
+
+## 2026-12-31 — Session 1 (Bug Fixes: Post-Calculation FK Crash & `.venv` Lock Collision)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Fixed Two Live Windows Testing Bugs:**
+  1. **`backend/database.py` — Removed `FOREIGN KEY (entry_id) REFERENCES sheet_entries(id) ON DELETE RESTRICT`:**
+     - Dropped the `entry_id` FK from `calculation_records` in `SCHEMA_SQL` while keeping `entry_id INTEGER` as an informational audit column, keeping the `sheet_id`/`draw_period_id`/`rule_set_id` FKs, and keeping both immutability triggers (`trg_calc_records_no_update`, `trg_calc_records_no_delete`). Re-saving zones or re-running OCR after calculation no longer fails with `sqlite3.IntegrityError: FOREIGN KEY constraint failed`.
+     - Added idempotent `_migrate_calculation_records_fk()` invoked from `Database.init_db()`: inspects `PRAGMA foreign_key_list(calculation_records)` outside an active transaction (`isolation_level=None`), and if a legacy FK targets `sheet_entries`, rebuilds `calculation_records` with `PRAGMA foreign_keys = OFF`, copying all existing rows via explicit columns and recreating `idx_calc_sheet_batch`, `trg_calc_records_no_update`, and `trg_calc_records_no_delete` with zero data loss.
+     - Extracted shared `CALCULATION_RECORDS_COLUMNS`, `CALCULATION_RECORDS_TABLE_BODY`, and `CALCULATION_RECORDS_INDEX_AND_TRIGGERS_SQL` constants to keep schema and migration in sync.
+  2. **`scripts/update_and_start.ps1` & `scripts/install_ollama_gpu.bat` — Prevented `.venv` Lock Collision:**
+     - Added `[switch]$SkipPython` to `scripts/update_and_start.ps1`; automatically skips Python check and Phase C (`.venv` sync) when `-SkipPython` is passed, or when both `-InstallOllama` and `-CheckOnly` are passed (unless explicitly overridden with `-SkipPython:$false`). Added a guard in Phase E if started without `-CheckOnly` when `.venv\Scripts\python.exe` does not exist.
+     - Updated `scripts/install_ollama_gpu.bat` to pass `-InstallOllama -SkipUpdate -SkipPython -CheckOnly` so it only installs Ollama and pulls `qwen2.5vl:3b` without touching `.venv`.
+  3. **Tests (`tests/test_api_and_image.py`):**
+     - Added `test_resave_zones_reocr_and_recalculate_preserves_audit_log` covering upload -> zones -> OCR -> calculate -> re-save zones -> re-run OCR -> re-calculate, verifying both audit batches persist and immutability triggers still block `UPDATE`/`DELETE`.
+     - Added `test_init_db_migrates_legacy_calculation_records_fk` verifying a pre-fix SQLite DB fails `replace_zones()` before `init_db()`, migrates idempotently with zero data loss, allows `replace_zones()`, and preserves index + both immutability triggers.
+- **Verification:** `.venv/bin/pytest -v` — **15 passed, 0 failed** (`1.27s`, 1 existing Starlette `httpx` deprecation warning). `pwsh` is not installed in this Linux container, so PowerShell parsing was verified manually for PS 5.1 compatibility.

@@ -8,7 +8,7 @@ echo   Installs Ollama and pulls qwen2.5vl:3b (~2.4 GB VRAM)
 echo ============================================================
 echo.
 
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0update_and_start.ps1" -InstallOllama -SkipUpdate -CheckOnly
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0update_and_start.ps1" -InstallOllama -SkipUpdate -SkipPython -CheckOnly
 set "EXIT_CODE=%ERRORLEVEL%"
 
 echo.

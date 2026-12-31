@@ -11,11 +11,17 @@
 
 .PARAMETER InstallOllama
     Install Ollama (via winget) if missing and pull qwen2.5vl:3b for GTX 1650 4 GB VRAM.
+
+.PARAMETER SkipPython
+    Skip Python prerequisite check and .venv dependency sync (Phase C).
+    Automatically enabled when both -InstallOllama and -CheckOnly are passed
+    unless explicitly overridden with -SkipPython:$false.
 #>
 param(
     [switch]$SkipUpdate,
     [switch]$CheckOnly,
-    [switch]$InstallOllama
+    [switch]$InstallOllama,
+    [switch]$SkipPython
 )
 
 $ErrorActionPreference = "Stop"
@@ -270,6 +276,10 @@ try {
     Write-Host "============================================================" -ForegroundColor Cyan
     Write-Host ""
 
+    $shouldSkipPython = $SkipPython.IsPresent -or (
+        $InstallOllama.IsPresent -and $CheckOnly.IsPresent -and -not $PSBoundParameters.ContainsKey("SkipPython")
+    )
+
     # --- Phase A: Prerequisite Auto-Installer (via winget) -------------------
     Write-Status "INFO" "Phase A: Checking prerequisites (Git, Python)..." "White"
 
@@ -300,29 +310,34 @@ try {
         }
     }
 
-    $pythonInfo = Find-PythonInvocation
-    if ($null -eq $pythonInfo) {
-        if (-not (Test-WingetAvailable)) {
-            Write-Status "ERROR" "Python 3.10+ not found and winget is unavailable. Please install Python 3.12 from https://www.python.org/downloads/ (check 'Add Python to PATH')." "Red"
-            exit 1
-        }
-        Write-Status "INSTALL" "Python 3.11/3.12 not found. Installing Python.Python.3.12 via winget..." "Cyan"
-        $null = Invoke-NativePassthrough -Exe "winget" -Arguments @(
-            "install", "--id", "Python.Python.3.12", "-e", "--source", "winget",
-            "--accept-package-agreements", "--accept-source-agreements"
-        )
-        Refresh-EnvironmentPath
+    $pythonInfo = $null
+    if ($shouldSkipPython) {
+        Write-Status "INFO" "Python check skipped (-SkipPython)." "Gray"
+    } else {
         $pythonInfo = Find-PythonInvocation
         if ($null -eq $pythonInfo) {
-            Write-Status "ERROR" "Python installation finished but Python 3.10+ was not detected. Restart this window or install Python 3.12 manually." "Red"
-            exit 1
-        }
-        Write-Status "OK" ("Python {0} installed ({1})" -f $pythonInfo.Version, $pythonInfo.Exe) "Green"
-    } else {
-        if ($pythonInfo.Preferred) {
-            Write-Status "OK" ("Python {0} ready ({1})" -f $pythonInfo.Version, $pythonInfo.Exe) "Green"
+            if (-not (Test-WingetAvailable)) {
+                Write-Status "ERROR" "Python 3.10+ not found and winget is unavailable. Please install Python 3.12 from https://www.python.org/downloads/ (check 'Add Python to PATH')." "Red"
+                exit 1
+            }
+            Write-Status "INSTALL" "Python 3.11/3.12 not found. Installing Python.Python.3.12 via winget..." "Cyan"
+            $null = Invoke-NativePassthrough -Exe "winget" -Arguments @(
+                "install", "--id", "Python.Python.3.12", "-e", "--source", "winget",
+                "--accept-package-agreements", "--accept-source-agreements"
+            )
+            Refresh-EnvironmentPath
+            $pythonInfo = Find-PythonInvocation
+            if ($null -eq $pythonInfo) {
+                Write-Status "ERROR" "Python installation finished but Python 3.10+ was not detected. Restart this window or install Python 3.12 manually." "Red"
+                exit 1
+            }
+            Write-Status "OK" ("Python {0} installed ({1})" -f $pythonInfo.Version, $pythonInfo.Exe) "Green"
         } else {
-            Write-Status "WARN" ("Using Python {0} ({1}). Python 3.11 or 3.12 is recommended for rapidocr-onnxruntime wheels." -f $pythonInfo.Version, $pythonInfo.Exe) "Yellow"
+            if ($pythonInfo.Preferred) {
+                Write-Status "OK" ("Python {0} ready ({1})" -f $pythonInfo.Version, $pythonInfo.Exe) "Green"
+            } else {
+                Write-Status "WARN" ("Using Python {0} ({1}). Python 3.11 or 3.12 is recommended for rapidocr-onnxruntime wheels." -f $pythonInfo.Version, $pythonInfo.Exe) "Yellow"
+            }
         }
     }
 
@@ -407,65 +422,70 @@ try {
 
     $venvDir = Join-Path $RepoRoot ".venv"
     $venvPython = Join-Path $venvDir "Scripts\python.exe"
-    $requirementsFile = Join-Path $RepoRoot "requirements.txt"
-    $hashFile = Join-Path $venvDir ".requirements.sha256"
 
-    if (-not (Test-Path $venvPython)) {
-        Write-Status "INSTALL" "Creating virtual environment (.venv)..." "Cyan"
-        $venvArgs = @()
-        $venvArgs += $pythonInfo.PrefixArgs
-        $venvArgs += @("-m", "venv", $venvDir)
-        $venvCode = Invoke-NativePassthrough -Exe $pythonInfo.Exe -Arguments $venvArgs
-        if ($venvCode -ne 0 -or -not (Test-Path $venvPython)) {
-            Write-Status "ERROR" "Failed to create .venv virtual environment." "Red"
-            exit 1
-        }
-        Write-Status "OK" "Virtual environment created." "Green"
-    }
+    if ($shouldSkipPython) {
+        Write-Status "INFO" "Phase C: Skipping virtual environment and Python package checks (-SkipPython)." "Gray"
+    } else {
+        $requirementsFile = Join-Path $RepoRoot "requirements.txt"
+        $hashFile = Join-Path $venvDir ".requirements.sha256"
 
-    if (-not (Test-Path $requirementsFile)) {
-        Write-Status "ERROR" ("Missing requirements file: {0}" -f $requirementsFile) "Red"
-        exit 1
-    }
-
-    $currentHash = (Get-FileHash -Path $requirementsFile -Algorithm SHA256).Hash.ToUpper()
-    $storedHash = ""
-    if (Test-Path $hashFile) {
-        $storedHash = (Get-Content -Path $hashFile -Raw).Trim().ToUpper()
-    }
-
-    $importCheck = Invoke-NativeQuiet -Exe $venvPython -Arguments @(
-        "-c", "import fastapi, uvicorn, cv2, openpyxl, rapidocr_onnxruntime"
-    )
-    $importsOk = ($importCheck.ExitCode -eq 0)
-    $hashMatches = ($currentHash -eq $storedHash)
-
-    if (-not $hashMatches -or -not $importsOk) {
-        if (-not $importsOk) {
-            Write-Status "INSTALL" "Missing core Python packages detected. Installing requirements..." "Cyan"
-        } else {
-            Write-Status "UPDATE" "requirements.txt changed. Syncing dependencies..." "Cyan"
-        }
-
-        $pipUpgradeCode = Invoke-NativePassthrough -Exe $venvPython -Arguments @("-m", "pip", "install", "--upgrade", "pip")
-        if ($pipUpgradeCode -ne 0) {
-            Write-Status "WARN" "Could not upgrade pip (possibly offline). Continuing with existing pip..." "Yellow"
-        }
-
-        $pipInstallCode = Invoke-NativePassthrough -Exe $venvPython -Arguments @("-m", "pip", "install", "-r", $requirementsFile)
-        if ($pipInstallCode -eq 0) {
-            Set-Content -Path $hashFile -Value $currentHash -Encoding ASCII -NoNewline
-            Write-Status "OK" "All Python dependencies are installed and synced." "Green"
-        } else {
-            if ($importsOk) {
-                Write-Status "WARN" "Failed to sync requirements.txt (possibly offline), but core packages are already installed. Continuing." "Yellow"
-            } else {
-                Write-Status "ERROR" "Failed to install required Python packages. Check internet connection or Python version." "Red"
+        if (-not (Test-Path $venvPython)) {
+            Write-Status "INSTALL" "Creating virtual environment (.venv)..." "Cyan"
+            $venvArgs = @()
+            $venvArgs += $pythonInfo.PrefixArgs
+            $venvArgs += @("-m", "venv", $venvDir)
+            $venvCode = Invoke-NativePassthrough -Exe $pythonInfo.Exe -Arguments $venvArgs
+            if ($venvCode -ne 0 -or -not (Test-Path $venvPython)) {
+                Write-Status "ERROR" "Failed to create .venv virtual environment." "Red"
                 exit 1
             }
+            Write-Status "OK" "Virtual environment created." "Green"
         }
-    } else {
-        Write-Status "OK" "Virtual environment and core packages are up to date." "Green"
+
+        if (-not (Test-Path $requirementsFile)) {
+            Write-Status "ERROR" ("Missing requirements file: {0}" -f $requirementsFile) "Red"
+            exit 1
+        }
+
+        $currentHash = (Get-FileHash -Path $requirementsFile -Algorithm SHA256).Hash.ToUpper()
+        $storedHash = ""
+        if (Test-Path $hashFile) {
+            $storedHash = (Get-Content -Path $hashFile -Raw).Trim().ToUpper()
+        }
+
+        $importCheck = Invoke-NativeQuiet -Exe $venvPython -Arguments @(
+            "-c", "import fastapi, uvicorn, cv2, openpyxl, rapidocr_onnxruntime"
+        )
+        $importsOk = ($importCheck.ExitCode -eq 0)
+        $hashMatches = ($currentHash -eq $storedHash)
+
+        if (-not $hashMatches -or -not $importsOk) {
+            if (-not $importsOk) {
+                Write-Status "INSTALL" "Missing core Python packages detected. Installing requirements..." "Cyan"
+            } else {
+                Write-Status "UPDATE" "requirements.txt changed. Syncing dependencies..." "Cyan"
+            }
+
+            $pipUpgradeCode = Invoke-NativePassthrough -Exe $venvPython -Arguments @("-m", "pip", "install", "--upgrade", "pip")
+            if ($pipUpgradeCode -ne 0) {
+                Write-Status "WARN" "Could not upgrade pip (possibly offline). Continuing with existing pip..." "Yellow"
+            }
+
+            $pipInstallCode = Invoke-NativePassthrough -Exe $venvPython -Arguments @("-m", "pip", "install", "-r", $requirementsFile)
+            if ($pipInstallCode -eq 0) {
+                Set-Content -Path $hashFile -Value $currentHash -Encoding ASCII -NoNewline
+                Write-Status "OK" "All Python dependencies are installed and synced." "Green"
+            } else {
+                if ($importsOk) {
+                    Write-Status "WARN" "Failed to sync requirements.txt (possibly offline), but core packages are already installed. Continuing." "Yellow"
+                } else {
+                    Write-Status "ERROR" "Failed to install required Python packages. Check internet connection or Python version." "Red"
+                    exit 1
+                }
+            }
+        } else {
+            Write-Status "OK" "Virtual environment and core packages are up to date." "Green"
+        }
     }
 
     # --- Phase D: Optional Ollama GPU Setup (-InstallOllama) -----------------
@@ -526,6 +546,11 @@ try {
         Write-Host ""
         Write-Status "OK" "All checks finished (-CheckOnly). Server was not started." "Green"
         exit 0
+    }
+
+    if (-not (Test-Path $venvPython)) {
+        Write-Status "ERROR" ("Virtual environment Python not found at {0}. Run without -SkipPython first." -f $venvPython) "Red"
+        exit 1
     }
 
     $lanIp = "127.0.0.1"
