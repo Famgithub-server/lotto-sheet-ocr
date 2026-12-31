@@ -1182,6 +1182,17 @@
                 const issueBadges = !isBlank
                   ? issues.map((is) => `<span class="issue-tag">${esc(formatIssue(is))}</span>`).join("")
                   : "";
+                const hints = !isBlank && Array.isArray(entry.hints) ? entry.hints : [];
+                const hintBadges = hints.length
+                  ? `<div class="hint-list">${hints
+                      .map((h) => {
+                        if (h.type === "PERMUTATION_SUGGESTION" && h.suggested_number) {
+                          return `<button type="button" class="hint-pill-btn" data-apply-hint-ekey="${esc(eKey)}" data-apply-hint-number="${esc(h.suggested_number)}" title="คลิกเพื่อเปลี่ยนตัวเลขเป็น ${esc(h.suggested_number)}">💡 ${esc(h.message)}</button>`;
+                        }
+                        return `<span class="hint-warn-badge">⚠️ ${esc(h.message)}</span>`;
+                      })
+                      .join("")}</div>`
+                  : "";
                 const rawNumHint =
                   entry.raw_ocr_number && entry.raw_ocr_number !== entry.verified_number
                     ? `<span class="raw-hint">OCR: ${esc(entry.raw_ocr_number)}</span>`
@@ -1220,7 +1231,7 @@
                         </div>
                       </div>
                     </td>
-                    <td>${issueBadges}</td>
+                    <td>${issueBadges}${hintBadges}</td>
                     <td style="text-align:center">
                       <input type="checkbox" title="ข้ามแถวนี้" data-efield="is_blank" data-ekey="${esc(eKey)}" ${isBlank ? "checked" : ""}>
                     </td>
@@ -1729,8 +1740,33 @@
       }
     });
 
-    // Crop Zoom, Single-Zone Re-OCR, Delete entry row & Add manual row buttons
+    // Crop Zoom, 1-Click Hint Suggestion Pill, Single-Zone Re-OCR, Delete entry row & Add manual row buttons
     $("verify-zones-container").addEventListener("click", async (e) => {
+      const hintBtn = e.target.closest(".hint-pill-btn[data-apply-hint-number]");
+      if (hintBtn) {
+        const eKey = hintBtn.dataset.applyHintEkey;
+        const suggested = hintBtn.dataset.applyHintNumber;
+        const entry = findEntryByKey(eKey);
+        if (!entry || !suggested) return;
+        entry.verified_number = suggested;
+        entry.hints = (Array.isArray(entry.hints) ? entry.hints : []).filter(
+          (h) => h.type !== "PERMUTATION_SUGGESTION"
+        );
+        state.entriesDirty = true;
+        state.dirtyEntryKeys.add(eKey);
+        const tr = hintBtn.closest("tr");
+        if (tr) {
+          const numInput = tr.querySelector('input.verify-input[data-efield="verified_number"]');
+          if (numInput) numInput.value = suggested;
+          tr.querySelectorAll(".hint-pill-btn").forEach((el) => el.remove());
+          const hintList = tr.querySelector(".hint-list");
+          if (hintList && !hintList.children.length) hintList.remove();
+        }
+        updateZoneHeaderLive(entry.zone_id);
+        showToast(`เปลี่ยนตัวเลขเป็น ${suggested} แล้ว (กด "บันทึกตัวเลข" เพื่อยืนยัน)`, "info", 2600);
+        return;
+      }
+
       const thumb = e.target.closest(".crop-thumb");
       if (thumb) {
         const modal = $("crop-zoom-modal");

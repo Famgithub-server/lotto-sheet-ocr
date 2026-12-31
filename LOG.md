@@ -286,3 +286,40 @@
      - Added `test_async_ocr_job_zone_patch_single_zone_reocr_and_draw_summary`, `test_ollama_zone_strip_compact_json_and_hybrid_fallback`, and `test_execute_sheet_ocr_uses_single_strip_for_ollama`.
 - **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**20 passed, 0 failed**, `2.40s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` review and GitHub push.
+
+---
+
+## 2026-12-31 — Session 1 (Confusable-Digit & Permutation-Aware OCR Upgrade Kickoff)
+
+- **Active Model:** Gemini Neon (Medium) *(Architect)*
+- **User Insight:** Digits-only focus with explicit disambiguation for confusable handwritten digits (`1/7`, `6/8`, `4/9`, `3/8`, `5/6`, `0/6`) and awareness of adjacent Thai lottery number reversals/permutations (e.g., `65`↔`56`, `316`↔`361`).
+- **Safe Design (Zero Silent Overwrites per `RULES.md` §3.3):**
+  1. **Border-Trimmed Cell Preprocessing & Strict Digit Cleanup:** Remove printed grid lines from cell crops before `RapidOCR` so borders aren't misread as `1`, expand lookalike letter-to-digit mapping, and trigger `hybrid` Ollama fallback on suspicious non-multiple-of-5 prices or low confidence.
+  2. **Confusable-Digit & Permutation-Context Ollama Prompts:** Explicitly guide `qwen2.5vl:3b` on `1/7`, `6/8`, `4/9`, `3/8`, `5/6`, `0/6` visual strokes, round price priors, and adjacent-row reversal/permutation context (strictly faithful to ink).
+  3. **Non-Destructive Smart Suggestion Pills in Tab 3 (`?v=6`):** Compute 1-click amber suggestions when an unverified entry is 1 confusable-digit edit away from a permutation of an adjacent row (e.g. `💡 อาจเป็น 56? (กลับจาก 65)`) or duplicates an adjacent entry (`⚠️ เลขซ้ำในโซน`) — human confirms with 1 click, never silently overwritten.
+- **Delegated to:** `Gemini Helium (High)`.
+
+---
+
+## 2026-12-31 — Session 1 (Confusable-Digit & Permutation-Aware OCR Upgrade Complete)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Changes:**
+  1. **Border-Trimmed Cell Preprocessing, Strict Digit Cleanup & Upgraded OCR Prompts (`backend/ocr_engine.py`):**
+     - Expanded `_LOOKALIKE_DIGITS` in `clean_digits()` to map `I/l/|/! -> 1`, `O/o/D/Q -> 0`, `B -> 8`, `S/s -> 5`, `Z/z -> 2`, `G/b -> 6`, `g/q -> 9`, `T -> 7`, and `A -> 4` alongside Thai digits (`๐-๙ -> 0-9`), then strip non-digits while keeping `raw_text` intact.
+     - Added `_suppress_edge_grid_lines()` and upgraded `_prepare_cell_for_rapidocr()` to trim the outer 6% edges, erase residual near-full-span vertical/horizontal printed grid borders in outer 6% edge bands (preventing border lines from being read as leading/trailing `1`s), apply gentle LAB CLAHE contrast boost (`clipLimit=1.8`), upscale small crops (`< 64px` height, `INTER_CUBIC`), and pad cleanly with a `14px` white border.
+     - Upgraded `OllamaVLMEngine` prompts (`recognize_digits`, `recognize_zone_pair`, `recognize_zone_strip`) to mandate digits `0-9` only, disambiguate `1/7`, `6/8`, `4/9`, `3/8`, `5/6`, and `0/6`, state the round-price prior (multiples of 5 or 10), and provide adjacent-row reversal/permutation context in `recognize_zone_strip` without contradicting actual handwriting.
+     - Updated `HybridLocalOCREngine.needs_vlm_fallback()` to also fall back to Ollama when a detected price is not a multiple of 5 (e.g., `106` from `0/6` confusion).
+  2. **Non-Destructive Confusable-Digit & Permutation Hint Engine (`backend/calculator.py`, `backend/app.py`):**
+     - Added symmetric `CONFUSABLE_DIGIT_PAIRS` (`1<->7`, `6<->8`, `4<->9`, `3<->8`, `5<->6`, `0<->6`, `0<->8`, `2<->7`, `1<->4`) and pure helper `analyze_zone_entry_hints(entries)` (never mutates inputs, per `RULES.md` §3.3).
+     - Emits `DUPLICATE_IN_ZONE`, `PERMUTATION_SUGGESTION` (1 confusable-digit edit matching a permutation/reversal of a neighbor within `±2` rows of the same digit length, 2 or 3 digits), and `UNUSUAL_PRICE` (positive price not divisible by 5) for non-blank, unverified entries while using all non-blank zone entries as context.
+     - Added `_decorate_entries_with_hints()` in `backend/app.py` and attached `entry["hints"]` across `GET /api/sheets/{id}`, `GET /api/sheets/{id}/entries`, `PUT /api/sheets/{id}/entries`, `DELETE /api/sheets/{id}/entries/{entry_id}`, and `_execute_sheet_ocr()` (both single-zone and full-sheet responses).
+  3. **Tab 3 1-Click Suggestion Pills (`frontend/` — Cache-Busted to `?v=6`):**
+     - Bumped asset URLs in `frontend/index.html` to `?v=6`.
+     - Added sleek amber pill/badge styles (`.hint-list`, `.hint-pill-btn`, `.hint-warn-badge`) in `frontend/styles.css`.
+     - Rendered `PERMUTATION_SUGGESTION` in Tab 3's `หมายเหตุ` column as clickable amber buttons (`💡 อาจเป็น 56? (กลับจาก 65)`) that fill `verified_number`, mark the row dirty, update live checksums, and clear the suggestion pill on click without auto-saving or silently overwriting. Rendered `DUPLICATE_IN_ZONE` and `UNUSUAL_PRICE` as subtle amber warning badges.
+  4. **Tests (`tests/test_calculator.py`, `tests/test_api_and_image.py`):**
+     - Added `test_clean_digits_thai_and_ocr_lookalikes`, `test_confusable_digit_pairs_are_symmetric`, and `test_analyze_zone_entry_hints_permutations_duplicates_and_prices` in `tests/test_calculator.py`.
+     - Updated `test_frontend_static_assets_served` to `?v=6` (and verified `.hint-pill-btn` / `data-apply-hint-number`), expanded `test_ollama_zone_strip_compact_json_and_hybrid_fallback` for non-multiple-of-5 fallback and prompt checks, and added `test_prepare_cell_suppresses_border_lines_and_api_returns_hints`.
+- **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**24 passed, 0 failed**, `2.34s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` review and GitHub push.

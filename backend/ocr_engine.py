@@ -31,6 +31,7 @@ _LOOKALIKE_DIGITS = str.maketrans(
     {
         "O": "0",
         "o": "0",
+        "D": "0",
         "Q": "0",
         "l": "1",
         "I": "1",
@@ -38,10 +39,15 @@ _LOOKALIKE_DIGITS = str.maketrans(
         "!": "1",
         "Z": "2",
         "z": "2",
+        "A": "4",
         "S": "5",
         "s": "5",
+        "G": "6",
+        "b": "6",
+        "T": "7",
         "B": "8",
         "g": "9",
+        "q": "9",
     }
 )
 
@@ -88,13 +94,48 @@ def _to_conf_decimal(value: Any) -> Decimal:
         return Decimal("0")
 
 
+def _suppress_edge_grid_lines(img: np.ndarray, edge_ratio: float = 0.06) -> np.ndarray:
+    """Erase residual thin printed grid border lines along the outer edge bands."""
+    if img.size == 0:
+        return img
+    cleaned = img.copy()
+    gray = cv2.cvtColor(cleaned, cv2.COLOR_BGR2GRAY) if cleaned.ndim == 3 else cleaned
+    h, w = gray.shape[:2]
+    dark = gray < 150
+
+    edge_x = max(1, int(w * edge_ratio))
+    edge_y = max(1, int(h * edge_ratio))
+
+    # Suppress vertical border lines covering >= 80% of height in left/right edge bands
+    for x in list(range(min(edge_x, w))) + list(range(max(0, w - edge_x), w)):
+        if float(dark[:, x].mean()) >= 0.80:
+            cleaned[:, x] = 255
+
+    # Suppress horizontal border lines covering >= 80% of width in top/bottom edge bands
+    for y in list(range(min(edge_y, h))) + list(range(max(0, h - edge_y), h)):
+        if float(dark[y, :].mean()) >= 0.80:
+            cleaned[y, :] = 255
+
+    return cleaned
+
+
 def _prepare_cell_for_rapidocr(image_path: str | Path) -> np.ndarray:
-    """Slightly trim borders, pad with white, and upscale tiny digit crops for ONNX OCR."""
+    """Trim/suppress grid borders, boost contrast with CLAHE, upscale small crops, and pad white."""
     img = read_image(image_path)
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     h, w = img.shape[:2]
     my = max(0, int(h * 0.06))
-    mx = max(0, int(w * 0.04))
+    mx = max(0, int(w * 0.06))
     cropped = img[my : max(my + 2, h - my), mx : max(mx + 2, w - mx)]
+    cropped = _suppress_edge_grid_lines(cropped, edge_ratio=0.06)
+
+    # Gentle CLAHE contrast enhancement on LAB lightness channel so 1/7 bars and 6/8 loops stay crisp
+    lab = cv2.cvtColor(cropped, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+    cropped = cv2.cvtColor(cv2.merge((clahe.apply(l_ch), a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
     ch = cropped.shape[0]
     if ch < 64:
         scale = 64.0 / float(max(1, ch))
@@ -103,7 +144,7 @@ def _prepare_cell_for_rapidocr(image_path: str | Path) -> np.ndarray:
             (max(1, int(cropped.shape[1] * scale)), 64),
             interpolation=cv2.INTER_CUBIC,
         )
-    return cv2.copyMakeBorder(cropped, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+    return cv2.copyMakeBorder(cropped, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=(255, 255, 255))
 
 
 class OCREngine(ABC):
@@ -282,7 +323,12 @@ class OllamaVLMEngine(OCREngine):
 
     def recognize_digits(self, image_path: str | Path) -> OCRResult:
         prompt = (
-            "Read ONLY the handwritten digits (0-9) in this lottery cell image. "
+            "Read ONLY the handwritten digits (0-9) in this Thai lottery cell image — "
+            "never letters or punctuation. "
+            "Disambiguate confusable handwritten digits carefully: "
+            "1 (straight stroke) vs 7 (horizontal top bar / crossbar), "
+            "6 (open top hook + bottom loop) vs 8 (two closed loops), "
+            "4 vs 9, 3 vs 8, 5 vs 6, and 0 vs 6. "
             "If blank, reply with an empty string. No explanation, digits only."
         )
         raw = self._call_generate(prompt, [self._encode_image(image_path)])
@@ -294,8 +340,15 @@ class OllamaVLMEngine(OCREngine):
         self, number_crop_path: str | Path, price_crop_path: str | Path
     ) -> tuple[OCRResult, OCRResult]:
         prompt = (
-            "Image 1 is a handwritten lottery NUMBER cell. "
+            "Image 1 is a handwritten Thai lottery NUMBER cell. "
             "Image 2 is the corresponding BET PRICE cell. "
+            "Output ONLY digits (0-9) — never letters or punctuation. "
+            "Disambiguate confusable handwritten digits carefully: "
+            "1 (straight stroke) vs 7 (horizontal top bar / crossbar), "
+            "6 (open top hook + bottom loop) vs 8 (two closed loops), "
+            "4 vs 9, 3 vs 8, 5 vs 6, and 0 vs 6. "
+            "Price column prior: bet prices are almost always round multiples of 5 or 10 "
+            "(e.g., 10, 20, 40, 50, 60, 100, 120, 200, 300, 400, 500). "
             'Return strict JSON only: {"number": "<digits>", "price": "<digits>"}.'
         )
         raw = self._call_generate(
@@ -339,6 +392,16 @@ class OllamaVLMEngine(OCREngine):
         prompt = (
             "Read this Thai lottery column-pair strip image: left side is NUMBER, right side is bet PRICE. "
             f"{digit_hint}{row_hint}"
+            "Return ONLY digits (0-9) for 'n' and 'p' — never letters or punctuation. "
+            "Disambiguate confusable handwritten digits carefully: "
+            "1 (straight stroke) vs 7 (horizontal top bar / crossbar), "
+            "6 (open top hook + bottom loop) vs 8 (two closed loops), "
+            "4 vs 9, 3 vs 8, 5 vs 6, and 0 vs 6. "
+            "Price column prior: bet prices are almost always round multiples of 5 or 10 "
+            "(e.g., 10, 20, 40, 50, 60, 100, 120, 200, 300, 400, 500). "
+            "Adjacent rows on Thai lottery sheets often contain reversals or permutations of the same digits "
+            "(e.g., 65 followed by 56, or 316 followed by 361/613). "
+            "Use neighboring rows as a visual clue when a stroke is ambiguous, but NEVER contradict the actual handwriting. "
             "Output ONLY a compact JSON array in top-to-bottom order with no extra text: "
             '[{"r":0,"n":"318","p":"200"}]'
         )
@@ -412,6 +475,9 @@ class HybridLocalOCREngine(OCREngine):
         if expected_digits and len(num_res.text) != int(expected_digits):
             return True
         if not price_res.text or not price_res.text.isdigit() or int(price_res.text) <= 0:
+            return True
+        # Classic OCR digit confusion prior (e.g., "106" instead of "100" from 0/6 confusion)
+        if int(price_res.text) % 5 != 0:
             return True
         if num_res.confidence < self.conf_threshold or price_res.confidence < self.conf_threshold:
             return True

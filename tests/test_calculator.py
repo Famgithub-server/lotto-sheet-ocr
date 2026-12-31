@@ -10,9 +10,11 @@ from pathlib import Path
 import pytest
 
 from backend.calculator import (
+    CONFUSABLE_DIGIT_PAIRS,
     DEFAULT_THAI_RULES,
     RestrictedRule,
     WinningNumbers,
+    analyze_zone_entry_hints,
     calculate_entry,
     calculate_sheet,
     split_combined_price,
@@ -20,6 +22,7 @@ from backend.calculator import (
     validate_sheet_checksums,
 )
 from backend.database import Database
+from backend.ocr_engine import clean_digits
 
 
 def test_rejects_raw_float_in_money_math() -> None:
@@ -234,3 +237,75 @@ def test_calculate_sheet_totals_and_immutable_db_triggers(tmp_path: Path) -> Non
     with pytest.raises(sqlite3.IntegrityError, match="immutable"):
         with db.connect() as conn:
             conn.execute("DELETE FROM calculation_records")
+
+
+def test_clean_digits_thai_and_ocr_lookalikes() -> None:
+    assert clean_digits("๐๑๒๓๔๕๖๗๘๙") == "0123456789"
+    assert clean_digits("lI|!OoDQBSsZzGbgqTA") == "1111000085522669974"
+    assert clean_digits("  lO6.- บาท  ") == "106"
+    assert clean_digits("฿ S8, G5") == "5865"
+    assert clean_digits("T4b") == "746"
+    assert clean_digits("abc-#* ") == "6"  # 'b' -> '6'
+    assert clean_digits("xyz-#* ") == "2"  # 'z' -> '2'
+    assert clean_digits("") == ""
+
+
+def test_confusable_digit_pairs_are_symmetric() -> None:
+    for d, partners in CONFUSABLE_DIGIT_PAIRS.items():
+        for p in partners:
+            assert d in CONFUSABLE_DIGIT_PAIRS.get(p, ()), f"{d} <-> {p} not symmetric"
+
+
+def test_analyze_zone_entry_hints_permutations_duplicates_and_prices() -> None:
+    entries = [
+        # Zone 1: 65 followed by 58 -> 58 suggests 56; 106 triggers unusual price
+        {"id": 1, "zone_id": 1, "row_index": 0, "verified_number": "65", "verified_price": 100, "is_blank": False, "is_verified": False},
+        {"id": 2, "zone_id": 1, "row_index": 1, "verified_number": "58", "verified_price": 106, "is_blank": False, "is_verified": False},
+        # Zone 2: 316 followed by 381 -> 381 suggests 361
+        {"id": 3, "zone_id": 2, "row_index": 0, "verified_number": "316", "verified_price": 50, "is_blank": False, "is_verified": False},
+        {"id": 4, "zone_id": 2, "row_index": 1, "verified_number": "381", "verified_price": 50, "is_blank": False, "is_verified": False},
+        # Zone 3: duplicates 42 / 42 + already-valid reversal pair 65 / 56
+        {"id": 5, "zone_id": 3, "row_index": 0, "verified_number": "42", "verified_price": 20, "is_blank": False, "is_verified": False},
+        {"id": 6, "zone_id": 3, "row_index": 1, "verified_number": "42", "verified_price": 20, "is_blank": False, "is_verified": False},
+        {"id": 7, "zone_id": 3, "row_index": 2, "verified_number": "65", "verified_price": 40, "is_blank": False, "is_verified": False},
+        {"id": 8, "zone_id": 3, "row_index": 3, "verified_number": "56", "verified_price": 40, "is_blank": False, "is_verified": False},
+        # Zone 4: verified row 65 still informs unverified neighbor 58, but verified row gets no hint
+        {"id": 9, "zone_id": 4, "row_index": 0, "verified_number": "65", "verified_price": 103, "is_blank": False, "is_verified": True},
+        {"id": 10, "zone_id": 4, "row_index": 1, "verified_number": "58", "verified_price": 15, "is_blank": False, "is_verified": False},
+        # Zone 5: blank row ignored
+        {"id": 11, "zone_id": 5, "row_index": 0, "verified_number": "58", "verified_price": 106, "is_blank": True, "is_verified": False},
+    ]
+    snapshot = copy.deepcopy(entries)
+    hints = analyze_zone_entry_hints(entries)
+
+    # Pure helper: NEVER mutates entries
+    assert entries == snapshot
+
+    # Zone 1: row 1 (58) suggests 56 from 65 AND flags unusual price 106
+    h2 = hints[2]
+    assert any(
+        h["type"] == "PERMUTATION_SUGGESTION" and h["suggested_number"] == "56" and h["neighbor_number"] == "65"
+        for h in h2
+    )
+    assert any(h["type"] == "UNUSUAL_PRICE" and "106" in h["message"] for h in h2)
+
+    # Zone 2: row 1 (381) suggests 361 from 316
+    h4 = hints[4]
+    assert any(
+        h["type"] == "PERMUTATION_SUGGESTION" and h["suggested_number"] == "361" and h["neighbor_number"] == "316"
+        for h in h4
+    )
+
+    # Zone 3: duplicates flagged; valid reversal pair 65/56 produces NO permutation suggestion
+    assert any(h["type"] == "DUPLICATE_IN_ZONE" and h["suggested_number"] is None for h in hints[5])
+    assert any(h["type"] == "DUPLICATE_IN_ZONE" and h["suggested_number"] is None for h in hints[6])
+    assert 7 not in hints
+    assert 8 not in hints
+
+    # Zone 4: verified row 9 has no hints, while unverified row 10 still gets 56 suggestion; price 15 (% 5 == 0) is fine
+    assert 9 not in hints
+    assert any(h["type"] == "PERMUTATION_SUGGESTION" and h["suggested_number"] == "56" for h in hints[10])
+    assert not any(h["type"] == "UNUSUAL_PRICE" for h in hints[10])
+
+    # Zone 5: blank row has no hints
+    assert 11 not in hints

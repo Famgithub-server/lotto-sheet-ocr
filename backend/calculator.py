@@ -811,3 +811,153 @@ def validate_sheet_checksums(
         "level2_grand_total": level2,
         "level3_entries": level3_entries,
     }
+
+
+# Symmetric confusable handwritten digit pairs for non-destructive OCR hints.
+# Never auto-applied — always presented to a human for confirmation (RULES.md §3.3).
+CONFUSABLE_DIGIT_PAIRS: dict[str, tuple[str, ...]] = {
+    "0": ("6", "8"),
+    "1": ("4", "7"),
+    "2": ("7",),
+    "3": ("8",),
+    "4": ("1", "9"),
+    "5": ("6",),
+    "6": ("0", "5", "8"),
+    "7": ("1", "2"),
+    "8": ("0", "3", "6"),
+    "9": ("4",),
+}
+
+
+def analyze_zone_entry_hints(
+    entries: Sequence[Mapping[str, Any]],
+) -> dict[int, list[dict[str, Any]]]:
+    """Return non-destructive OCR review hints keyed by ``entry['id']``.
+
+    Pure helper — never mutates ``entries``. Checks each zone's non-blank, unverified
+    entries in row order for:
+    1. ``DUPLICATE_IN_ZONE``: same ``verified_number`` appears more than once in the zone.
+    2. ``PERMUTATION_SUGGESTION``: replacing exactly 1 digit with a confusable partner
+       produces a permutation/reversal of a neighboring entry within ``±2`` rows.
+    3. ``UNUSUAL_PRICE``: positive price that is not a multiple of 5 (e.g. ``106``).
+    """
+    hints_by_entry_id: dict[int, list[dict[str, Any]]] = {}
+    entries_by_zone: dict[Any, list[tuple[int, Mapping[str, Any]]]] = {}
+
+    for pos, entry in enumerate(entries):
+        if entry.get("is_blank"):
+            continue
+        entries_by_zone.setdefault(entry.get("zone_id"), []).append((pos, entry))
+
+    five = Decimal("5")
+
+    for _zone_id, indexed_rows in entries_by_zone.items():
+        # Preserve explicit row_index order (falling back to input order)
+        ordered = [
+            row
+            for _, row in sorted(
+                indexed_rows,
+                key=lambda item: (
+                    item[1].get("row_index") if item[1].get("row_index") is not None else item[0],
+                    item[0],
+                ),
+            )
+        ]
+
+        # Count occurrences of each valid number across all non-blank rows in the zone
+        num_counts: dict[str, int] = {}
+        row_nums: list[str] = []
+        for entry in ordered:
+            raw_num = entry.get("verified_number")
+            num_str = "" if raw_num is None else str(raw_num).strip()
+            row_nums.append(num_str)
+            if num_str and num_str.isdigit():
+                num_counts[num_str] = num_counts.get(num_str, 0) + 1
+
+        for idx, entry in enumerate(ordered):
+            entry_id = entry.get("id")
+            if entry_id is None:
+                continue
+            # Only attach hints for unverified entries; verified rows act as trusted context
+            if entry.get("is_verified"):
+                continue
+
+            entry_hints: list[dict[str, Any]] = []
+            num_str = row_nums[idx]
+
+            # 1. Duplicate in same zone
+            if num_str and num_str.isdigit() and num_counts.get(num_str, 0) > 1:
+                entry_hints.append(
+                    {
+                        "type": "DUPLICATE_IN_ZONE",
+                        "message": "เลขซ้ำในโซนนี้ (อาจอ่านเลขกลับผิด)",
+                        "suggested_number": None,
+                    }
+                )
+
+            # 2. Permutation / reversal 1-confusable-digit suggestion within ±2 rows
+            if num_str and num_str.isdigit() and len(num_str) in (2, 3):
+                sorted_cur = sorted(num_str)
+                # Order neighbors by closest distance first, earlier row on tie
+                neighbor_indices = [
+                    j
+                    for j in range(max(0, idx - 2), min(len(ordered), idx + 3))
+                    if j != idx
+                ]
+                neighbor_indices.sort(key=lambda j: (abs(j - idx), j))
+                immediate_neighbor_nums = {
+                    row_nums[j]
+                    for j in neighbor_indices
+                    if row_nums[j] and row_nums[j].isdigit() and len(row_nums[j]) == len(num_str)
+                }
+
+                already_perm = any(
+                    sorted(n_num) == sorted_cur for n_num in immediate_neighbor_nums
+                )
+                if not already_perm:
+                    seen_suggestions: set[str] = set()
+                    for j in neighbor_indices:
+                        n_num = row_nums[j]
+                        if not n_num or not n_num.isdigit() or len(n_num) != len(num_str):
+                            continue
+                        sorted_n = sorted(n_num)
+                        for char_pos, ch in enumerate(num_str):
+                            for alt in CONFUSABLE_DIGIT_PAIRS.get(ch, ()):
+                                candidate = num_str[:char_pos] + alt + num_str[char_pos + 1 :]
+                                if (
+                                    candidate != n_num
+                                    and sorted(candidate) == sorted_n
+                                    and candidate not in immediate_neighbor_nums
+                                    and candidate not in seen_suggestions
+                                ):
+                                    seen_suggestions.add(candidate)
+                                    entry_hints.append(
+                                        {
+                                            "type": "PERMUTATION_SUGGESTION",
+                                            "suggested_number": candidate,
+                                            "neighbor_number": n_num,
+                                            "message": f"อาจเป็น {candidate}? (กลับจาก {n_num})",
+                                        }
+                                    )
+
+            # 3. Suspicious non-multiple-of-5 price
+            price_raw = entry.get("verified_price")
+            if price_raw not in (None, ""):
+                try:
+                    parsed_price = to_decimal(price_raw)
+                    if parsed_price > ZERO and (parsed_price % five) != ZERO:
+                        price_disp = fmt_money(parsed_price)
+                        entry_hints.append(
+                            {
+                                "type": "UNUSUAL_PRICE",
+                                "message": f"ราคา {price_disp} ไม่ลงท้าย 0/5 (เช็กเลข 0/6/8)",
+                                "suggested_number": None,
+                            }
+                        )
+                except (ValueError, TypeError):
+                    pass
+
+            if entry_hints:
+                hints_by_entry_id[int(entry_id)] = entry_hints
+
+    return hints_by_entry_id

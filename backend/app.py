@@ -27,6 +27,7 @@ from .calculator import (
     RestrictedRule,
     VALID_ODD_SPLIT_MODES,
     WinningNumbers,
+    analyze_zone_entry_hints,
     calculate_sheet,
     fmt_money,
     normalize_decimal,
@@ -171,6 +172,17 @@ def _decorate_entry(entry: dict[str, Any]) -> dict[str, Any]:
     out["number_crop_url"] = f"/crops/{rel_num}" if rel_num else None
     out["price_crop_url"] = f"/crops/{rel_price}" if rel_price else None
     return out
+
+
+def _decorate_entries_with_hints(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    hints_map = analyze_zone_entry_hints(entries)
+    decorated: list[dict[str, Any]] = []
+    for entry in entries:
+        out = _decorate_entry(entry)
+        eid = entry.get("id")
+        out["hints"] = hints_map.get(int(eid), []) if eid is not None else []
+        decorated.append(out)
+    return decorated
 
 
 def _get_rules_for_sheet(db: Database, sheet: dict[str, Any], override_rule_set_id: int | None = None) -> dict[str, Any]:
@@ -392,7 +404,7 @@ def _execute_sheet_ocr(
             "zone": target_zones[0],
             "engine": engine.name,
             "entry_count": len(new_entries),
-            "entries": [_decorate_entry(e) for e in saved_entries],
+            "entries": _decorate_entries_with_hints(saved_entries),
             "checksums": checksums,
         }
 
@@ -411,7 +423,7 @@ def _execute_sheet_ocr(
         "sheet": _decorate_sheet(updated_sheet or sheet),
         "engine": engine.name,
         "entry_count": len(saved_entries),
-        "entries": [_decorate_entry(e) for e in saved_entries],
+        "entries": _decorate_entries_with_hints(saved_entries),
         "checksums": checksums,
     }
 
@@ -749,7 +761,7 @@ def create_app(
         if sheet is None:
             raise HTTPException(status_code=404, detail="Sheet not found.")
         zones = db.list_zones(sheet_id)
-        entries = [_decorate_entry(e) for e in db.list_entries(sheet_id)]
+        entries = _decorate_entries_with_hints(db.list_entries(sheet_id))
         rule_set = _get_rules_for_sheet(db, sheet)
         checksums = validate_sheet_checksums(
             zones, entries, sheet.get("grand_total"), rules_map=rule_set["rules"]
@@ -1096,7 +1108,7 @@ def create_app(
             zones, entries, sheet.get("grand_total"), rules_map=rule_set["rules"]
         )
         return {
-            "entries": [_decorate_entry(e) for e in entries],
+            "entries": _decorate_entries_with_hints(entries),
             "checksums": checksums,
         }
 
@@ -1164,7 +1176,7 @@ def create_app(
             zones, updated_entries, sheet.get("grand_total"), rules_map=rule_set["rules"]
         )
         return {
-            "entries": [_decorate_entry(e) for e in updated_entries],
+            "entries": _decorate_entries_with_hints(updated_entries),
             "checksums": checksums,
         }
 
@@ -1183,7 +1195,7 @@ def create_app(
             zones, entries, sheet.get("grand_total"), rules_map=rule_set["rules"]
         )
         return {
-            "entries": [_decorate_entry(e) for e in entries],
+            "entries": _decorate_entries_with_hints(entries),
             "checksums": checksums,
         }
 

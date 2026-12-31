@@ -259,9 +259,9 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css?v=5" in index_res.text
-        assert "/static/canvas_zones.js?v=5" in index_res.text
-        assert "/static/app.js?v=5" in index_res.text
+        assert "/static/styles.css?v=6" in index_res.text
+        assert "/static/canvas_zones.js?v=6" in index_res.text
+        assert "/static/app.js?v=6" in index_res.text
         assert "calc-loading-card" in index_res.text
         assert "ocr-progress-card" in index_res.text
         assert "metric-grand-target-input" in index_res.text
@@ -269,6 +269,8 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         assert "crop-zoom-modal" in index_res.text
         assert "ระบบอ่านโพยหวย" in index_res.text
 
+        assert "data-apply-hint-number" in client.get("/static/app.js").text
+        assert ".hint-pill-btn" in client.get("/static/styles.css").text
         for asset_path, expected_type in (
             ("/static/styles.css", "text/css"),
             ("/static/canvas_zones.js", "javascript"),
@@ -1112,6 +1114,31 @@ def test_ollama_zone_strip_compact_json_and_hybrid_fallback(tmp_path: Path) -> N
     hybrid.recognize_zone_pair("n.png", "p.png", expected_digits=3)
     fake_ollama.recognize_zone_pair.assert_called_once()
 
+    # Non-multiple-of-5 price (e.g. 106 from 0/6 confusion) triggers Ollama fallback even at high confidence
+    fake_ollama.reset_mock()
+    fake_rapid.recognize_zone_pair.return_value = (
+        OCRResult(text="123", raw_text="123", confidence=Decimal("0.99")),
+        OCRResult(text="106", raw_text="106", confidence=Decimal("0.99")),
+    )
+    hybrid.recognize_zone_pair("n.png", "p.png", expected_digits=3)
+    fake_ollama.recognize_zone_pair.assert_called_once()
+
+    # Verify upgraded Ollama prompts include confusable-digit guidance & permutation context
+    assert "0-9" in prompt_sent
+    assert "1 (straight stroke) vs 7" in prompt_sent
+    assert "6 (open top hook" in prompt_sent
+    assert "multiples of 5 or 10" in prompt_sent
+    assert "reversals or permutations" in prompt_sent
+
+    with patch.object(eng, "_call_generate", return_value="7") as mock_dig:
+        eng.recognize_digits(strip_out)
+    assert "1 (straight stroke) vs 7" in mock_dig.call_args.args[0]
+
+    with patch.object(eng, "_call_generate", return_value='{"number":"65","price":"100"}') as mock_pair:
+        eng.recognize_zone_pair(strip_out, strip_out)
+    pair_prompt = mock_pair.call_args.args[0]
+    assert "0-9" in pair_prompt and "multiples of 5 or 10" in pair_prompt
+
 
 def test_execute_sheet_ocr_uses_single_strip_for_ollama(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1184,3 +1211,108 @@ def test_execute_sheet_ocr_uses_single_strip_for_ollama(
         assert data["entries"][0]["number_crop_url"] is not None
         assert data["entries"][1]["verified_number"] == "456"
         assert data["entries"][1]["verified_price"] == 100
+
+
+def test_prepare_cell_suppresses_border_lines_and_api_returns_hints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify border-line suppression in RapidOCR prep and non-destructive hints in sheet/entries APIs."""
+    import cv2
+    import numpy as np
+
+    from backend.ocr_engine import _prepare_cell_for_rapidocr
+
+    # 1. Synthetic white cell with a dark vertical grid border line near the outer left edge
+    cell = np.full((50, 100, 3), 255, dtype=np.uint8)
+    cell[:, 7] = (10, 10, 10)  # inside outer 6% after trimming 6px -> sits at col 1 of cropped image
+    cell[15:35, 48:53] = (20, 20, 20)  # short digit-like stroke in center must remain
+    cell_path = tmp_path / "border_cell.png"
+    cv2.imwrite(str(cell_path), cell)
+
+    prepared = _prepare_cell_for_rapidocr(cell_path)
+    gray = cv2.cvtColor(prepared, cv2.COLOR_BGR2GRAY)
+    # Center stroke preserved (dark pixels exist near center)
+    h, w = gray.shape
+    assert gray[h // 4 : (3 * h) // 4, w // 3 : (2 * w) // 3].min() < 120
+    # Left border region (first 30px = 14px pad + suppressed edge band) is clean white (no vertical line)
+    assert gray[:, :22].min() > 240
+
+    # 2. API endpoints GET /api/sheets/{id} and GET /api/sheets/{id}/entries include hints without mutating values
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    sample_file = _create_synthetic_sheet(tmp_path / "hints_sheet.png", num_pairs=1, num_rows=4)
+
+    with TestClient(app) as client:
+        with sample_file.open("rb") as fh:
+            s = client.post(
+                "/api/sheets/upload",
+                files={"file": ("hints_sheet.png", fh, "image/png")},
+                data={"customer_name": "HintsTest", "grand_total": "206"},
+            ).json()
+        sid = s["id"]
+        zid = client.post(
+            f"/api/sheets/{sid}/zones",
+            json={
+                "zones": [
+                    {
+                        "label": "Col1",
+                        "category": "บน",
+                        "x": 0.1,
+                        "y": 0.1,
+                        "w": 0.4,
+                        "h": 0.5,
+                        "split_ratio": 0.55,
+                        "expected_subtotal": 206,
+                    }
+                ]
+            },
+        ).json()["zones"][0]["id"]
+
+        put_res = client.put(
+            f"/api/sheets/{sid}/entries",
+            json={
+                "entries": [
+                    {
+                        "zone_id": zid,
+                        "row_index": 0,
+                        "category": "บน",
+                        "verified_number": "65",
+                        "verified_price": 100,
+                        "is_blank": False,
+                        "is_verified": False,
+                    },
+                    {
+                        "zone_id": zid,
+                        "row_index": 1,
+                        "category": "บน",
+                        "verified_number": "58",
+                        "verified_price": 106,
+                        "is_blank": False,
+                        "is_verified": False,
+                    },
+                ]
+            },
+        )
+        assert put_res.status_code == 200
+
+        for endpoint in (f"/api/sheets/{sid}", f"/api/sheets/{sid}/entries"):
+            res = client.get(endpoint)
+            assert res.status_code == 200
+            entries = res.json()["entries"]
+            row1 = next(e for e in entries if e["row_index"] == 1)
+            # Never auto-overwritten!
+            assert row1["verified_number"] == "58"
+            assert row1["verified_price"] == 106
+            assert isinstance(row1["hints"], list)
+            assert any(
+                h["type"] == "PERMUTATION_SUGGESTION" and h["suggested_number"] == "56"
+                for h in row1["hints"]
+            )
+            assert any(h["type"] == "UNUSUAL_PRICE" for h in row1["hints"])
