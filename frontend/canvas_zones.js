@@ -271,55 +271,79 @@
       return null;
     }
 
-    _snapToGrid(x1, y1, x2, y2) {
+    _snapToGrid(startX, startY, curX, curY) {
       const g = this.gridData;
       if (!g || (!g.column_pairs?.length && (!g.x_lines?.length || !g.y_lines?.length))) {
         return {
-          x: Math.min(x1, x2),
-          y: Math.min(y1, y2),
-          w: Math.abs(x2 - x1),
-          h: Math.abs(y2 - y1),
+          x: Math.min(startX, curX),
+          y: Math.min(startY, curY),
+          w: Math.abs(curX - startX),
+          h: Math.abs(curY - startY),
           split_ratio: 0.55,
+          row_count_hint: null,
           mode: "FREEHAND",
         };
       }
 
-      const rawLeft = Math.min(x1, x2);
-      const rawRight = Math.max(x1, x2);
-      const rawTop = Math.min(y1, y2);
-      const rawBottom = Math.max(y1, y2);
-      const midX = (rawLeft + rawRight) / 2;
+      const rawLeft = Math.min(startX, curX);
+      const rawRight = Math.max(startX, curX);
+      const rawTop = Math.min(startY, curY);
+      const rawBottom = Math.max(startY, curY);
 
-      // Snap vertically to nearest detected horizontal grid lines
+      // Snap vertically to containing detected horizontal grid lines so multi-row drags span cleanly
       let snapTop = rawTop;
       let snapBottom = rawBottom;
+      let rowCountHint = null;
       if (g.y_lines && g.y_lines.length >= 2) {
-        snapTop = findNearest(g.y_lines, rawTop);
-        snapBottom = findNearest(g.y_lines, rawBottom);
-        if (snapBottom <= snapTop) {
-          // Pick the enclosing row band if user clicked nearly horizontally
-          const yIdx = g.y_lines.findIndex((y) => y > rawTop);
-          if (yIdx > 0) {
-            snapTop = g.y_lines[yIdx - 1];
-            snapBottom = g.y_lines[yIdx];
+        const yLines = [...g.y_lines].map(Number).sort((a, b) => a - b);
+
+        // Top boundary: last horizontal line at or above min(startY, curY)
+        let startRowIdx = 0;
+        for (let i = 0; i < yLines.length - 1; i += 1) {
+          if (yLines[i] <= rawTop) {
+            startRowIdx = i;
+          } else {
+            break;
           }
         }
+
+        // Bottom boundary: first horizontal line at or below max(startY, curY)
+        let endRowIdx = yLines.length - 1;
+        for (let i = startRowIdx + 1; i < yLines.length; i += 1) {
+          if (yLines[i] >= rawBottom) {
+            endRowIdx = i;
+            break;
+          }
+        }
+
+        if (endRowIdx <= startRowIdx) {
+          endRowIdx = Math.min(yLines.length - 1, startRowIdx + 1);
+        }
+
+        snapTop = yLines[startRowIdx];
+        snapBottom = yLines[endRowIdx];
+        rowCountHint = endRowIdx - startRowIdx;
       }
 
-      // Snap horizontally to nearest detected [Number | Price] column pair
+      // Snap horizontally to the detected [Number | Price] column pair containing startX
       let snapX = rawLeft;
       let snapW = rawRight - rawLeft;
       let splitRatio = 0.55;
 
       if (g.column_pairs && g.column_pairs.length > 0) {
-        let bestPair = g.column_pairs[0];
-        let bestDist = Infinity;
-        for (const pair of g.column_pairs) {
-          const pCenter = pair.x + pair.w / 2;
-          const dist = Math.abs(midX - pCenter);
-          if (dist < bestDist) {
-            bestDist = dist;
-            bestPair = pair;
+        let bestPair = g.column_pairs.find(
+          (pair) => startX >= pair.x && startX <= pair.x + pair.w
+        );
+        if (!bestPair) {
+          bestPair = g.column_pairs[0];
+          let bestDist = Infinity;
+          for (const pair of g.column_pairs) {
+            const pCenter = pair.x + pair.w / 2;
+            const dist = Math.abs(startX - pCenter);
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestPair = pair;
+            }
           }
         }
         snapX = bestPair.x;
@@ -334,12 +358,15 @@
         }
       }
 
+      const clampedX = clamp(snapX, 0, 0.99);
+      const clampedY = clamp(snapTop, 0, 0.99);
       return {
-        x: clamp(snapX, 0, 0.99),
-        y: clamp(snapTop, 0, 0.99),
-        w: clamp(snapW, 0.01, 1 - clamp(snapX, 0, 0.99)),
-        h: clamp(snapBottom - snapTop, 0.01, 1 - clamp(snapTop, 0, 0.99)),
+        x: clampedX,
+        y: clampedY,
+        w: clamp(snapW, 0.01, 1 - clampedX),
+        h: clamp(snapBottom - snapTop, 0.01, 1 - clampedY),
         split_ratio: splitRatio,
+        row_count_hint: rowCountHint,
         mode: "GRID_SNAP",
       };
     }
@@ -462,6 +489,7 @@
             w,
             h,
             split_ratio: 0.55,
+            row_count_hint: null,
             category: this.activeCategory,
             mode: "FREEHAND",
           };
@@ -503,7 +531,7 @@
             h: Number(dz.h.toFixed(5)),
             split_ratio: Number((dz.split_ratio || 0.55).toFixed(4)),
             expected_subtotal: null,
-            row_count_hint: null,
+            row_count_hint: dz.row_count_hint != null ? Number(dz.row_count_hint) : null,
             mode: dz.mode || "FREEHAND",
           };
           this.zones.push(newZone);
@@ -655,7 +683,12 @@
       }
 
       // Category badge label at top-left
-      const badgeText = idx >= 0 ? `#${idx + 1} ${z.category}` : z.category;
+      const badgeText =
+        idx >= 0
+          ? `#${idx + 1} ${z.category}`
+          : z.row_count_hint
+            ? `${z.category} (${z.row_count_hint} แถว)`
+            : z.category;
       ctx.font = "bold 11.5px sans-serif";
       const textW = ctx.measureText(badgeText).width;
       const bw = Math.min(Math.max(textW + 12, 48), Math.max(zw, 70));

@@ -138,3 +138,13 @@
   1. **Top tab bar (`.tabbar` / `.tab-btn`):** Eliminated the unintended vertical scrollbar at `1280x800` by adding `overflow-y: hidden;` (preserving `overflow-x: auto;` for narrow screens), replacing `margin-bottom: -2px` with a flush `box-shadow: inset 0 -2px 0 var(--border)` baseline on `.tabbar` (and `.tab-btn:hover`), and aligning tab buttons cleanly (`display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; line-height: 1.4;`).
   2. **Tab 4 `เลขอั้น / จ่ายครึ่ง` card (`.restricted-form` / `.form-row-4`):** Changed `.form-row-4` to a clean 2-row responsive grid (`repeat(2, minmax(0, 1fr))`, collapsing to `1fr` at `<=640px`), added `min-width: 0` on `.field` and `.settings-col`, constrained `.field > input/select/textarea` to `width: 100%; min-width: 0; max-width: 100%;`, and added `margin-bottom: 12px` on `.restricted-form` so all inputs and the `ประเภท` select stay neatly inside the card boundary at both `1280x800` and `1024px`.
 - **Verification:** `.venv/bin/pytest -v` — **13 passed, 0 failed** (`1.10s`, 1 existing Starlette `httpx` deprecation warning).
+
+---
+
+## 2026-12-31 — Session 1 (GRID_SNAP Multi-Row Drag Fix & Cache-Busting)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Changes:**
+  1. **`frontend/canvas_zones.js` (`_snapToGrid`, `_handlePointerMove`, `_handlePointerUp`, `_drawZone`):** Fixed multi-row `GRID_SNAP` dragging by snapping horizontally to the `column_pairs` entry containing `startX` (falling back to nearest center to `startX`), snapping vertically from the last `y_lines` entry `<= min(startY, curY)` to the first `y_lines` entry `>= max(startY, curY)`, preserving and auto-populating `row_count_hint = endRowIdx - startRowIdx` on the created zone (previously hardcoded to `null`), and displaying the spanned row count on the live drag badge.
+  2. **`frontend/index.html`:** Added `?v=2` cache-busting query strings to `/static/styles.css?v=2`, `/static/canvas_zones.js?v=2`, and `/static/app.js?v=2`.
+  3. **`frontend/styles.css`:** Added `scrollbar-width: none` and `::-webkit-scrollbar { display: none; }` on `.tabbar` (keeping `overflow-y: hidden`), explicit `box-sizing: border-box; min-width: 0; width: 100%; max-width: 100%;` on `.restricted-form input/select`, and `min-width: 0` on `.settings-col .card` to guarantee clean fit at `1280x800`.
