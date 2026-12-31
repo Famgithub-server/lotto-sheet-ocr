@@ -1811,6 +1811,32 @@ tr.audit-winner-row.winner-pulse {
   font-weight: 700;
 }
 
+.ocr-progress-card.ocr-progress-error {
+  border-color: #fca5a5;
+  background: #fef2f2;
+}
+
+.ocr-progress-card.ocr-progress-error .ocr-progress-top,
+.ocr-progress-card.ocr-progress-error .ocr-progress-pct {
+  color: #991b1b;
+}
+
+.ocr-progress-card.ocr-progress-error .ocr-progress-track {
+  background: #fee2e2;
+}
+
+.ocr-progress-card.ocr-progress-error .ocr-progress-fill {
+  background: #dc2626;
+  animation: none;
+}
+
+.ocr-progress-card.ocr-progress-error .ocr-progress-meta {
+  flex-direction: column;
+  gap: 2px;
+  color: #7f1d1d;
+  word-break: break-word;
+}
+
 .inline-edit-metric {
   display: inline-flex;
   align-items: center;

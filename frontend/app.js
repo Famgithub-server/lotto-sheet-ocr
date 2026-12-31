@@ -281,6 +281,7 @@
   }
 
   async function refreshOllamaGpuBadge() {
+    if (!$("pill-ollama-gpu")) return;
     try {
       const info = await apiFetch("/api/system/info");
       if (info && info.ollama_runtime) {
@@ -297,22 +298,26 @@
       state.systemInfo = info;
 
       const lanPill = $("pill-lan-url");
-      lanPill.textContent = `LAN: ${info.lan_url}`;
-      lanPill.className = "status-pill status-ok";
+      if (lanPill) {
+        lanPill.textContent = `LAN: ${info.lan_url}`;
+        lanPill.className = "status-pill status-ok";
+      }
 
       updateOllamaGpuBadge(info.ollama_runtime);
 
       const engines = info.ocr_engines || [];
       const avail = engines.filter((e) => e.available && e.name !== "mock");
       const ocrPill = $("pill-ocr-status");
-      if (avail.length > 0) {
-        ocrPill.textContent = `OCR พร้อมใช้: ${avail.map((e) => e.name).join(", ")}`;
-        ocrPill.className = "status-pill status-ok";
-      } else {
-        ocrPill.textContent = "OCR: เฉพาะโหมดทดสอบ (mock)";
-        ocrPill.className = "status-pill status-warn";
+      if (ocrPill) {
+        if (avail.length > 0) {
+          ocrPill.textContent = `OCR พร้อมใช้: ${avail.map((e) => e.name).join(", ")}`;
+          ocrPill.className = "status-pill status-ok";
+        } else {
+          ocrPill.textContent = "OCR: เฉพาะโหมดทดสอบ (mock)";
+          ocrPill.className = "status-pill status-warn";
+        }
+        ocrPill.title = engines.map((e) => `${e.name}: ${e.available ? "OK" : "OFF"} - ${e.message}`).join("\n");
       }
-      ocrPill.title = engines.map((e) => `${e.name}: ${e.available ? "OK" : "OFF"} - ${e.message}`).join("\n");
 
       // Populate OCR engine dropdown in Tab 2 with clear Thai speed/accuracy hints
       const sel = $("mapper-ocr-engine");
@@ -332,10 +337,16 @@
         if (firstOk) sel.value = firstOk.name;
       }
     } catch (err) {
-      $("pill-lan-url").textContent = "LAN: ติดต่อเซิร์ฟเวอร์ไม่ได้";
-      $("pill-lan-url").className = "status-pill status-err";
-      $("pill-ocr-status").textContent = "OCR: ไม่ทราบสถานะ";
-      $("pill-ocr-status").className = "status-pill status-err";
+      const lanPill = $("pill-lan-url");
+      if (lanPill) {
+        lanPill.textContent = "LAN: ติดต่อเซิร์ฟเวอร์ไม่ได้";
+        lanPill.className = "status-pill status-err";
+      }
+      const ocrPill = $("pill-ocr-status");
+      if (ocrPill) {
+        ocrPill.textContent = "OCR: ไม่ทราบสถานะ";
+        ocrPill.className = "status-pill status-err";
+      }
       if (!err.isNetworkError) {
         showToast(`ไม่สามารถโหลดข้อมูลระบบ: ${err.message}`, "err");
       }
@@ -935,7 +946,9 @@
       const elapsedEl = $("ocr-progress-elapsed");
       const etaEl = $("ocr-progress-eta");
       const cancelBtn = $("btn-cancel-ocr");
+      const isError = status.status === "error";
       card.classList.remove("hidden");
+      card.classList.toggle("ocr-progress-error", isError);
 
       const doneZ = Number(status.done_zones || 0);
       const totalZ = Number(status.total_zones || 0);
@@ -943,7 +956,9 @@
       const pct = Math.max(0, Math.min(100, Number(status.percent || 0)));
       const label = status.current_zone_label ? ` (${status.current_zone_label})` : "";
 
-      if (status.status === "done") {
+      if (isError) {
+        zoneEl.textContent = "เกิดข้อผิดพลาดในการอ่านเลข";
+      } else if (status.status === "done") {
         zoneEl.textContent = `อ่านครบ ${totalZ}/${totalZ} โซนเรียบร้อยแล้ว!`;
       } else if (status.status === "cancelled") {
         zoneEl.textContent = "ยกเลิกการอ่านเลขแล้ว";
@@ -955,13 +970,15 @@
         zoneEl.textContent = "กำลังเริ่มอ่านเลข...";
       }
 
-      pctEl.textContent = `${pct}%`;
-      fillEl.style.width = `${pct}%`;
+      pctEl.textContent = isError ? "ผิดพลาด" : `${pct}%`;
+      fillEl.style.width = isError ? "100%" : `${pct}%`;
 
       const elapsed = Number(status.elapsed_seconds || 0);
       elapsedEl.textContent = `ผ่านไป ${elapsed.toFixed(1)} วิ`;
 
-      if (status.status === "done") {
+      if (isError) {
+        etaEl.textContent = status.error || "Unknown error";
+      } else if (status.status === "done") {
         etaEl.textContent = "เสร็จสิ้น";
       } else if (status.status === "cancelled") {
         etaEl.textContent = "ยกเลิกแล้ว";
@@ -1080,15 +1097,17 @@
               if (engine === "ollama" || engine === "hybrid") refreshOllamaGpuBadge();
             } else if (st.status === "error") {
               resetBtn();
-              progressCard.classList.add("hidden");
+              updateOcrProgressUI(st);
               showToast(`รัน OCR ไม่สำเร็จ: ${st.error || "Unknown error"}`, "err", 6000);
               if (engine === "ollama" || engine === "hybrid") refreshOllamaGpuBadge();
             }
           } catch (pollErr) {
             resetBtn();
-            progressCard.classList.add("hidden");
             if (!pollErr.isNetworkError) {
+              updateOcrProgressUI({ status: "error", error: pollErr.message, elapsed_seconds: 0 });
               showToast(`ติดตามสถานะ OCR ไม่สำเร็จ: ${pollErr.message}`, "err", 6000);
+            } else {
+              updateOcrProgressUI({ status: "error", error: pollErr.message, elapsed_seconds: 0 });
             }
           }
         };
@@ -1098,7 +1117,7 @@
         setTimeout(pollOnce, 250);
       } catch (err) {
         resetBtn();
-        progressCard.classList.add("hidden");
+        updateOcrProgressUI({ status: "error", error: err.message, elapsed_seconds: 0 });
         if (!err.isNetworkError) {
           showToast(`รัน OCR ไม่สำเร็จ: ${err.message}`, "err", 6000);
         }

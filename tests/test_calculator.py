@@ -247,6 +247,12 @@ def test_clean_digits_thai_and_ocr_lookalikes() -> None:
     assert clean_digits("T4b") == "746"
     assert clean_digits("abc-#* ") == "6"  # 'b' -> '6'
     assert clean_digits("xyz-#* ") == "2"  # 'z' -> '2'
+    assert clean_digits("M00") == "100"
+    assert clean_digits("M0o") == "100"
+    assert clean_digits(" m0O ") == "100"
+    assert clean_digits("N00") == "100"
+    assert clean_digits("W0o") == "100"
+    assert clean_digits("H00") == "100"
     assert clean_digits("") == ""
 
 
@@ -309,3 +315,38 @@ def test_analyze_zone_entry_hints_permutations_duplicates_and_prices() -> None:
 
     # Zone 5: blank row has no hints
     assert 11 not in hints
+
+
+def test_hints_consecutive_duplicates_and_confidence_gate() -> None:
+    entries = [
+        # Non-consecutive duplicate 24 separated by 42/23/32 -> NO DUPLICATE_IN_ZONE
+        {"id": 101, "zone_id": 10, "row_index": 0, "verified_number": "24", "verified_price": 20, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 102, "zone_id": 10, "row_index": 1, "verified_number": "42", "verified_price": 20, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 103, "zone_id": 10, "row_index": 2, "verified_number": "23", "verified_price": 30, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 104, "zone_id": 10, "row_index": 3, "verified_number": "32", "verified_price": 30, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 105, "zone_id": 10, "row_index": 4, "verified_number": "24", "verified_price": 50, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        # Consecutive duplicate 55/55 across non-blank rows -> BOTH flagged
+        {"id": 106, "zone_id": 11, "row_index": 0, "verified_number": "55", "verified_price": 20, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 107, "zone_id": 11, "row_index": 1, "verified_number": "99", "verified_price": 20, "ocr_confidence": "0.95", "is_blank": True, "is_verified": False},
+        {"id": 108, "zone_id": 11, "row_index": 2, "verified_number": "55", "verified_price": 20, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        # Confidence gate for PERMUTATION_SUGGESTION (isolated zones so neighbors don't shadow)
+        {"id": 109, "zone_id": 12, "row_index": 0, "verified_number": "65", "verified_price": 50, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 110, "zone_id": 12, "row_index": 1, "verified_number": "58", "verified_price": 50, "ocr_confidence": "0.90", "flags": [], "is_blank": False, "is_verified": False},  # high conf -> suppressed
+        {"id": 113, "zone_id": 13, "row_index": 0, "verified_number": "65", "verified_price": 50, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 111, "zone_id": 13, "row_index": 1, "verified_number": "58", "verified_price": 50, "ocr_confidence": "0.84", "flags": [], "is_blank": False, "is_verified": False},  # < 0.85 -> shown
+        {"id": 114, "zone_id": 14, "row_index": 0, "verified_number": "65", "verified_price": 50, "ocr_confidence": "0.95", "is_blank": False, "is_verified": False},
+        {"id": 112, "zone_id": 14, "row_index": 1, "verified_number": "58", "verified_price": 50, "ocr_confidence": "0.95", "flags": ["DIGIT_LENGTH_MISMATCH"], "is_blank": False, "is_verified": False},  # flagged -> shown
+    ]
+    hints = analyze_zone_entry_hints(entries)
+
+    for eid in (101, 102, 103, 104, 105):
+        assert not any(h["type"] == "DUPLICATE_IN_ZONE" for h in hints.get(eid, []))
+
+    assert any(h["type"] == "DUPLICATE_IN_ZONE" for h in hints[106])
+    assert any(h["type"] == "DUPLICATE_IN_ZONE" for h in hints[108])
+
+    # High-confidence unflagged row 110 gets NO PERMUTATION_SUGGESTION
+    assert not any(h["type"] == "PERMUTATION_SUGGESTION" for h in hints.get(110, []))
+    # Low-confidence row 111 and flagged row 112 DO get PERMUTATION_SUGGESTION
+    assert any(h["type"] == "PERMUTATION_SUGGESTION" and h["suggested_number"] == "56" for h in hints[111])
+    assert any(h["type"] == "PERMUTATION_SUGGESTION" and h["suggested_number"] == "56" for h in hints[112])

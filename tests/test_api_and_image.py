@@ -259,16 +259,19 @@ def test_frontend_static_assets_served(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "text/html" in index_res.headers.get("content-type", "")
-        assert "/static/styles.css?v=8" in index_res.text
-        assert "/static/canvas_zones.js?v=8" in index_res.text
-        assert "/static/app.js?v=8" in index_res.text
+        assert "/static/styles.css?v=9" in index_res.text
+        assert "/static/canvas_zones.js?v=9" in index_res.text
+        assert "/static/app.js?v=9" in index_res.text
         assert "calc-loading-card" in index_res.text
         assert "calc-step-1" in index_res.text
         assert "calc-step-4" in index_res.text
         assert "calc-verdict-banner" in index_res.text
         assert "ocr-progress-card" in index_res.text
         assert "btn-cancel-ocr" in index_res.text
-        assert "pill-ollama-gpu" in index_res.text
+        assert "btn-open-audit-logs" in index_res.text
+        assert "pill-lan-url" not in index_res.text
+        assert "pill-ollama-gpu" not in index_res.text
+        assert "pill-ocr-status" not in index_res.text
         assert "metric-grand-target-input" in index_res.text
         assert "draw-summary-card" in index_res.text
         assert "crop-zoom-modal" in index_res.text
@@ -1602,3 +1605,142 @@ def test_hybrid_mode_uses_at_most_one_strip_per_zone_and_cancel_ocr(
         assert final_st is not None, "OCR job did not transition to cancelled"
         assert final_st["cancel_requested"] is True
         assert final_st["eta_seconds"] is None
+
+
+def test_rapidocr_tight_ink_fallback_and_resilient_hybrid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify RapidOCR rec-only fallback (48px tight-ink crop), 120s timeout, and resilient Hybrid."""
+    from decimal import Decimal
+    from unittest.mock import patch
+
+    from backend.ocr_engine import (
+        OCRResult,
+        OllamaVLMEngine,
+        RapidOCREngine,
+    )
+
+    assert config.OLLAMA_TIMEOUT_SECONDS >= 120.0
+
+    # 1. Create a synthetic cell image with dark handwritten-like ink inside white margin
+    cell = np.full((60, 120, 3), 255, dtype=np.uint8)
+    cv2.putText(cell, "427", (25, 42), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (20, 20, 20), 3)
+    cell_path = tmp_path / "tight_num.png"
+    cv2.imwrite(str(cell_path), cell)
+
+    seen_calls: list[tuple[tuple[int, ...], dict]] = []
+
+    def fake_rapid_call(img, **kwargs):
+        seen_calls.append((img.shape, kwargs))
+        if kwargs.get("use_det") is False:
+            return ([["427", 0.91]], 0.01)
+        # Simulate DBNet clipping 427 -> 24
+        return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "24", 0.88]], 0.01)
+
+    eng = RapidOCREngine()
+    eng._engine = fake_rapid_call
+    res = eng.recognize_digits(cell_path, expected_digits=3)
+    assert res.text == "427"
+    assert len(seen_calls) == 2
+    assert seen_calls[1][0][0] == 48
+    assert seen_calls[1][1] == {"use_det": False, "use_cls": False, "use_rec": True}
+
+    # Empty primary triggers fallback
+    seen_calls.clear()
+
+    def fake_empty_call(img, **kwargs):
+        seen_calls.append((img.shape, kwargs))
+        if kwargs.get("use_det") is False:
+            return ([["23", 0.85]], 0.01)
+        return (None, 0.01)
+
+    eng._engine = fake_empty_call
+    res_empty = eng.recognize_digits(cell_path, expected_digits=2)
+    assert res_empty.text == "23"
+    assert len(seen_calls) == 2
+
+    # Price "0" triggers fallback and prefers non-zero "100"
+    def fake_zero_price_call(_img, **kwargs):
+        if kwargs.get("use_det") is False:
+            return ([["M0o", 0.86]], 0.01)
+        return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "0", 0.70]], 0.01)
+
+    eng._engine = fake_zero_price_call
+    res_price = eng.recognize_digits(cell_path, expected_digits=None)
+    assert res_price.text == "100"
+
+    # 2. Hybrid mode gracefully keeps RapidOCR results when Ollama times out / raises
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "data" / "inbox")
+    monkeypatch.setattr(config, "SHEETS_DIR", tmp_path / "data" / "sheets")
+    monkeypatch.setattr(config, "PREVIEWS_DIR", tmp_path / "data" / "previews")
+    monkeypatch.setattr(config, "CROPS_DIR", tmp_path / "data" / "crops")
+    db_path = tmp_path / "data" / "db.sqlite"
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+
+    app = create_app(db_path=db_path, enable_watcher=False)
+    sample_file = _create_synthetic_sheet(tmp_path / "hybrid_resilient.png", num_pairs=1, num_rows=4)
+
+    with TestClient(app) as client:
+        with sample_file.open("rb") as fh:
+            s = client.post(
+                "/api/sheets/upload",
+                files={"file": ("hybrid_resilient.png", fh, "image/png")},
+                data={"customer_name": "ResilientTest", "grand_total": "200"},
+            ).json()
+        sid = s["id"]
+        p0 = client.get(f"/api/sheets/{sid}/grid").json()["column_pairs"][0]
+        client.post(
+            f"/api/sheets/{sid}/zones",
+            json={
+                "zones": [
+                    {
+                        "label": "Col1",
+                        "category": "ท้ายที่ 1",
+                        "x": p0["x"],
+                        "y": p0["y"],
+                        "w": p0["w"],
+                        "h": p0["h"],
+                        "split_ratio": p0["split_ratio"],
+                        "expected_subtotal": 200,
+                    }
+                ]
+            },
+        )
+
+        with (
+            patch.object(RapidOCREngine, "is_available", return_value=(True, "ok")),
+            patch.object(OllamaVLMEngine, "is_available", return_value=(True, "ok")),
+            patch.object(
+                RapidOCREngine,
+                "recognize_zone_pair",
+                side_effect=[
+                    (
+                        OCRResult("123", "123", Decimal("0.92")),
+                        OCRResult("100", "100", Decimal("0.95")),
+                    ),
+                    (
+                        OCRResult("45", "45", Decimal("0.55")),  # triggers Ollama fallback
+                        OCRResult("100", "100", Decimal("0.90")),
+                    ),
+                ],
+            ),
+            patch.object(
+                OllamaVLMEngine,
+                "recognize_zone_strip",
+                side_effect=RuntimeError("Ollama timed out after 120s"),
+            ),
+        ):
+            res_h = client.post(f"/api/sheets/{sid}/ocr", json={"engine": "hybrid", "skip_blank": True})
+
+        assert res_h.status_code == 200
+        data_h = res_h.json()
+        assert data_h["entry_count"] == 2
+        assert data_h["entries"][0]["verified_number"] == "123"
+        assert data_h["entries"][0]["verified_price"] == 100
+        # Row 1 kept RapidOCR output instead of crashing the whole job
+        assert data_h["entries"][1]["verified_number"] == "45"
+        assert data_h["entries"][1]["verified_price"] == 100
+        raw_ocr = data_h["sheet"]["raw_ocr"]
+        assert isinstance(raw_ocr, dict)
+        assert "Ollama timed out after 120s" in raw_ocr["zones"][0]["ollama_fallback_error"]

@@ -410,3 +410,45 @@
 - **Audit of Other Helpers:** Reviewed all remaining functions in `scripts/update_and_start.ps1` (`Write-Status`, `Refresh-EnvironmentPath`, `Invoke-NativeQuiet`, `Test-WingetAvailable`, `Test-TcpConnectivity`, `Find-GitExe`, `Test-PythonCandidate`, `Find-PythonInvocation`, `Find-OllamaExe`) and `scripts/wake_desktop.ps1` (`Show-ThaiAlert`, `Test-ServerHealth`, `Test-DesktopPing`, `Start-RemoteServerTask`) — no other pipeline-pollution issues found.
 - **Verification:** `.venv/bin/pytest -v` passed (**26 passed, 0 failed**, `2.53s`, 1 existing Starlette `httpx` deprecation warning).
 - **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.
+
+---
+
+## 2026-12-31 — Session 1 (Real-Sheet RapidOCR Rescue, Resilient Hybrid & Clean Header Upgrade)
+
+- **Active Model:** Gemini Neon (Medium) *(Real-World Error Analysis)*
+- **Findings from User's Real RapidOCR Screenshot (`GPU 1525 / RAM 1499 MB`):**
+  1. RapidOCR already gets ~85% of handwritten cells exact in ~2s; the remaining misses (`23`/`32` empty, `427->24`, `287->7`, `100->M00->0`) are classic DBNet (`use_det=True`) clipping on tiny single-word cells.
+  2. Tab 3 hints were too noisy on valid repeating 2-digit entries (`24/42/23/32`) and high-confidence 3-digit entries (`610`, `530`, `853`).
+  3. In `hybrid` mode, an Ollama timeout/error aborted the entire job instead of gracefully keeping RapidOCR results.
+  4. User requested removing the 3 technical status pills (`LAN`, `GPU`, `OCR พร้อมใช้`) from the top header bar.
+- **Delegated to `Gemini Helium (High)` (`?v=9`).**
+
+---
+
+## 2026-12-31 — Session 1 (Real-Sheet RapidOCR Rescue, Resilient Hybrid & Clean Header Complete)
+
+- **Active Model:** Gemini Helium (High) *(Implementer / Executor)*
+- **Implemented Changes:**
+  1. **Clean Up Top Navigation Bar (`frontend/index.html`, `frontend/app.js`, `tests/test_api_and_image.py` — Cache-Busted to `?v=9`):**
+     - Removed `#pill-lan-url`, `#pill-ollama-gpu`, and `#pill-ocr-status` from `.topbar-status`, keeping only `#btn-open-audit-logs` (`ประวัติ Log`).
+     - Guarded all DOM references to the removed pills in `frontend/app.js` (`refreshOllamaGpuBadge()` early-returns if `#pill-ollama-gpu` is absent; `loadSystemInfo()` guards `lanPill` and `ocrPill` in both success and error paths).
+     - Bumped static asset query strings (`styles.css`, `canvas_zones.js`, `app.js`) to `?v=9`.
+  2. **Rescue Missed Handwritten Digits in `RapidOCR` (`backend/ocr_engine.py`):**
+     - Updated `clean_digits(raw_text)` to normalize cursive-`1` before double-zero misreads matching `^[MNWHmnwh]0[oO0]$` (e.g., `M00`, `M0o`) to `"100"`.
+     - Added `_prepare_tight_ink_for_rec(image_path, target_height=48)` (grid-border suppression via `_suppress_edge_grid_lines`, dark-ink bounding-box crop, small proportional white margin, resize to PP-OCRv4 `48px` height), `_parse_rapidocr_result()` (supports both det+rec `[box, text, score]` and rec-only `[text, score]` outputs), and `_pick_better_ocr_result()` (prefers non-empty, `expected_digits` match, non-zero price when `expected_digits is None`, digit-length closeness, and confidence).
+     - Updated `RapidOCREngine.recognize_digits(image_path, expected_digits=None)` to run standard `engine(img)` first and fall back to `engine(tight_img, use_det=False, use_cls=False, use_rec=True)` (wrapped in `try/except`) whenever the primary read is empty, `"0"`/`"00"`, or does not match `expected_digits`.
+     - Propagated `expected_digits` through `OCREngine.recognize_zone_pair`, `RapidOCREngine.recognize_zone_pair`, `OllamaVLMEngine.recognize_zone_pair`, `HybridLocalOCREngine.recognize_zone_pair`, and `_execute_sheet_ocr` in `backend/app.py`.
+  3. **Resilient `Hybrid` Mode & Persistent Error Display (`backend/config.py`, `backend/app.py`, `frontend/app.js`, `frontend/styles.css`):**
+     - Increased default `OLLAMA_TIMEOUT_SECONDS` from `60` to `120`.
+     - Wrapped `engine.ollama.recognize_zone_strip(...)` in `_execute_sheet_ocr()` (`hybrid` branch) with `try/except Exception as exc`: on timeout/error, keeps `rapid_pairs` results instead of aborting the job and records `"ollama_fallback_error": str(exc)` on that zone's `zone_logs` entry.
+     - Updated `updateOcrProgressUI()` and OCR error paths in `frontend/app.js` (plus `.ocr-progress-error` styling in `frontend/styles.css`) so `/ocr/status` errors remain visibly rendered inside `#ocr-progress-card` instead of disappearing behind a toast.
+  4. **De-Noise Tab 3 Hints (`backend/calculator.py`):**
+     - Restricted `DUPLICATE_IN_ZONE` to consecutive non-blank rows with the exact same `verified_number` (`row[i] == row[i-1]`).
+     - Added `_is_low_confidence_or_flagged(entry)` so `PERMUTATION_SUGGESTION` is only emitted when `ocr_confidence` is missing/`None`, below `0.85`, or `flags` is non-empty.
+  5. **Tests (`tests/test_calculator.py`, `tests/test_api_and_image.py`):**
+     - Added assertions for `clean_digits("M00")`/`"M0o"`/`"m0O"`/`"N00"`/`"W0o"`/`"H00"` -> `"100"`.
+     - Added `test_hints_consecutive_duplicates_and_confidence_gate`.
+     - Updated `test_frontend_static_assets_served` for `?v=9` and removal of the 3 topbar status pills (keeping `#btn-open-audit-logs`).
+     - Added `test_rapidocr_tight_ink_fallback_and_resilient_hybrid` verifying `OLLAMA_TIMEOUT_SECONDS >= 120`, `48px` tight-ink `use_det=False, use_cls=False, use_rec=True` fallback on clipped/empty/zero reads, and resilient `hybrid` fallback keeping RapidOCR values + recording `ollama_fallback_error`.
+- **Verification:** `node --check frontend/app.js && node --check frontend/canvas_zones.js` passed; `.venv/bin/pytest -v` passed (**28 passed, 0 failed**, `2.97s`, 1 existing Starlette `httpx` deprecation warning).
+- **Next Step:** Ready for `Gemini Neon (Medium)` to review and push to GitHub.

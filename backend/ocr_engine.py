@@ -81,7 +81,11 @@ def clean_digits(raw_text: str) -> str:
     """Translate Thai digits & common OCR digit lookalikes, then keep digits ``0-9`` only."""
     if not raw_text:
         return ""
-    text = str(raw_text).translate(_THAI_TO_ARABIC).translate(_LOOKALIKE_DIGITS)
+    raw_str = str(raw_text).strip()
+    # Real-sheet RapidOCR quirk: cursive serif '1' before '00' misread as M00 / M0o / N00 / etc.
+    if re.fullmatch(r"[MNWHmnwh]0[oO0]", raw_str):
+        return "100"
+    text = raw_str.translate(_THAI_TO_ARABIC).translate(_LOOKALIKE_DIGITS)
     return re.sub(r"[^0-9]", "", text)
 
 
@@ -147,6 +151,112 @@ def _prepare_cell_for_rapidocr(image_path: str | Path) -> np.ndarray:
     return cv2.copyMakeBorder(cropped, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=(255, 255, 255))
 
 
+def _prepare_tight_ink_for_rec(image_path: str | Path, target_height: int = 48) -> np.ndarray | None:
+    """Tightly crop dark ink (after grid-border suppression) and resize to PP-OCRv4 rec height (48px)."""
+    img = read_image(image_path)
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    h, w = img.shape[:2]
+    if h == 0 or w == 0:
+        return None
+    my = max(0, int(h * 0.05))
+    mx = max(0, int(w * 0.05))
+    cropped = img[my : max(my + 2, h - my), mx : max(mx + 2, w - mx)]
+    cropped = _suppress_edge_grid_lines(cropped, edge_ratio=0.06)
+
+    gray = cv2.cvtColor(cropped, cv2.COLOR_BGR2GRAY)
+    bg = float(np.percentile(gray, 90))
+    ink_thresh = min(200.0, bg - 25.0)
+    dark_mask = gray < ink_thresh
+    if int(dark_mask.sum()) < 8:
+        return None
+
+    ys, xs = np.where(dark_mask)
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    tight = cropped[y0:y1, x0:x1]
+    bh, bw = tight.shape[:2]
+    if bh == 0 or bw == 0:
+        return None
+
+    pad_y = max(2, int(round(bh * 0.10)))
+    pad_x = max(4, int(round(bh * 0.16)))
+    padded = cv2.copyMakeBorder(tight, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+
+    ph, pw = padded.shape[:2]
+    scale = float(target_height) / float(max(1, ph))
+    new_w = max(16, int(round(pw * scale)))
+    interp = cv2.INTER_CUBIC if scale >= 1.0 else cv2.INTER_AREA
+    return cv2.resize(padded, (new_w, target_height), interpolation=interp)
+
+
+def _parse_rapidocr_result(result: Any) -> OCRResult:
+    """Parse RapidOCR output for both det+rec ([box, text, score]) and rec-only ([text, score])."""
+    if not result:
+        return OCRResult(text="", raw_text="", confidence=Decimal("0"))
+
+    entries: list[tuple[float, str, Decimal]] = []
+    for idx, item in enumerate(result):
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        if len(item) >= 3 and isinstance(item[0], (list, tuple, np.ndarray)):
+            # det + rec format: [box_points, text, score]
+            try:
+                min_x = float(min(pt[0] for pt in item[0]))
+            except (TypeError, ValueError):
+                min_x = float(idx)
+            txt = str(item[1]).strip()
+            conf = _to_conf_decimal(item[2])
+        else:
+            # rec-only format: [text, score]
+            min_x = float(idx)
+            txt = str(item[0]).strip()
+            conf = _to_conf_decimal(item[1])
+        if txt:
+            entries.append((min_x, txt, conf))
+
+    if not entries:
+        return OCRResult(text="", raw_text="", confidence=Decimal("0"))
+
+    entries.sort(key=lambda t: t[0])
+    raw_text = " ".join(t[1] for t in entries)
+    cleaned = clean_digits(raw_text)
+    confs = [t[2] for t in entries]
+    avg_conf = (sum(confs, Decimal("0")) / Decimal(len(confs))).quantize(Decimal("0.0001"))
+    return OCRResult(text=cleaned, raw_text=raw_text, confidence=avg_conf)
+
+
+def _pick_better_ocr_result(
+    primary: OCRResult,
+    fallback: OCRResult,
+    *,
+    expected_digits: int | None = None,
+) -> OCRResult:
+    """Choose the stronger OCR candidate between standard det+rec and tight-ink rec-only."""
+
+    def _score(res: OCRResult) -> tuple[int, int, int, int, Decimal]:
+        non_empty = 1 if res.text else 0
+        matches_len = (
+            1
+            if (expected_digits is not None and res.text and len(res.text) == int(expected_digits))
+            else 0
+        )
+        # For price cells (expected_digits is None), non-zero beats spurious "0" / "00" reads.
+        non_zero_price = (
+            1
+            if (expected_digits is None and res.text and res.text.isdigit() and int(res.text) > 0)
+            else 0
+        )
+        len_closeness = (
+            -abs(len(res.text) - int(expected_digits))
+            if (expected_digits is not None and res.text)
+            else 0
+        )
+        return (non_empty, matches_len, non_zero_price, len_closeness, res.confidence)
+
+    return fallback if _score(fallback) > _score(primary) else primary
+
+
 class OCREngine(ABC):
     """Abstract interface for all local OCR backends."""
 
@@ -161,9 +271,13 @@ class OCREngine(ABC):
         """Recognize handwritten digits inside a single cell crop."""
 
     def recognize_zone_pair(
-        self, number_crop_path: str | Path, price_crop_path: str | Path
+        self,
+        number_crop_path: str | Path,
+        price_crop_path: str | Path,
+        expected_digits: int | None = None,
     ) -> tuple[OCRResult, OCRResult]:
         """Recognize a ``[number, price]`` cell pair."""
+        del expected_digits
         return (
             self.recognize_digits(number_crop_path),
             self.recognize_digits(price_crop_path),
@@ -220,32 +334,46 @@ class RapidOCREngine(OCREngine):
             )
         return (True, "RapidOCR (ONNXRuntime) is installed and ready.")
 
-    def recognize_digits(self, image_path: str | Path) -> OCRResult:
+    def recognize_digits(
+        self,
+        image_path: str | Path,
+        expected_digits: int | None = None,
+    ) -> OCRResult:
         engine = self._ensure_loaded()
         img = _prepare_cell_for_rapidocr(image_path)
         result, _ = engine(img)
-        if not result:
-            return OCRResult(text="", raw_text="", confidence=Decimal("0"))
+        primary = _parse_rapidocr_result(result)
 
-        # Sort detected boxes left-to-right by minimum x coordinate
-        ordered = sorted(result, key=lambda item: min(pt[0] for pt in item[0]))
-        raw_parts: list[str] = []
-        confs: list[Decimal] = []
-        for item in ordered:
-            txt = str(item[1]).strip()
-            conf = _to_conf_decimal(item[2])
-            if txt:
-                raw_parts.append(txt)
-                confs.append(conf)
-
-        raw_text = " ".join(raw_parts)
-        cleaned = clean_digits(raw_text)
-        avg_conf = (
-            (sum(confs, Decimal("0")) / Decimal(len(confs))).quantize(Decimal("0.0001"))
-            if confs
-            else Decimal("0")
+        needs_fallback = (
+            not primary.text
+            or primary.text in ("0", "00")
+            or (expected_digits is not None and len(primary.text) != int(expected_digits))
         )
-        return OCRResult(text=cleaned, raw_text=raw_text, confidence=avg_conf)
+        if not needs_fallback:
+            return primary
+
+        tight_img = _prepare_tight_ink_for_rec(image_path, target_height=48)
+        if tight_img is None:
+            return primary
+
+        try:
+            rec_out, _ = engine(tight_img, use_det=False, use_cls=False, use_rec=True)
+        except Exception:
+            return primary
+
+        fallback = _parse_rapidocr_result(rec_out)
+        return _pick_better_ocr_result(primary, fallback, expected_digits=expected_digits)
+
+    def recognize_zone_pair(
+        self,
+        number_crop_path: str | Path,
+        price_crop_path: str | Path,
+        expected_digits: int | None = None,
+    ) -> tuple[OCRResult, OCRResult]:
+        return (
+            self.recognize_digits(number_crop_path, expected_digits=expected_digits),
+            self.recognize_digits(price_crop_path, expected_digits=None),
+        )
 
 
 class OllamaVLMEngine(OCREngine):
@@ -341,8 +469,12 @@ class OllamaVLMEngine(OCREngine):
         return OCRResult(text=cleaned, raw_text=raw, confidence=conf)
 
     def recognize_zone_pair(
-        self, number_crop_path: str | Path, price_crop_path: str | Path
+        self,
+        number_crop_path: str | Path,
+        price_crop_path: str | Path,
+        expected_digits: int | None = None,
     ) -> tuple[OCRResult, OCRResult]:
+        del expected_digits
         prompt = (
             "Image 1 is a handwritten Thai lottery NUMBER cell. "
             "Image 2 is the corresponding BET PRICE cell. "
@@ -515,7 +647,9 @@ class HybridLocalOCREngine(OCREngine):
         *,
         expected_digits: int | None = None,
     ) -> tuple[OCRResult, OCRResult]:
-        num_res, price_res = self.rapid.recognize_zone_pair(number_crop_path, price_crop_path)
+        num_res, price_res = self.rapid.recognize_zone_pair(
+            number_crop_path, price_crop_path, expected_digits=expected_digits
+        )
         if self.needs_vlm_fallback(num_res, price_res, expected_digits=expected_digits):
             return self.ollama.recognize_zone_pair(number_crop_path, price_crop_path)
         return (num_res, price_res)

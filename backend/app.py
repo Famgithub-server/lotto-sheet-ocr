@@ -360,6 +360,7 @@ def _execute_sheet_ocr(
                         engine.rapid.recognize_zone_pair(
                             row["number_crop_path"],
                             row["price_crop_path"],
+                            expected_digits=expected_digits,
                         )
                     )
 
@@ -374,16 +375,21 @@ def _execute_sheet_ocr(
 
                 # Step 3: If ANY rows failed RapidOCR, make EXACTLY ONE whole-zone VLM strip call
                 strip_rows_hybrid: list[Any] = []
+                ollama_fallback_error: str | None = None
                 if uncertain_indices:
                     if cancel_check is not None and cancel_check():
                         raise _OCRCancelledError()
                     strip_path = config.CROPS_DIR / f"sheet_{sheet_id}" / f"zone_{z['id']}_strip.jpg"
                     save_zone_strip(img_path, z, strip_path)
-                    strip_rows_hybrid = engine.ollama.recognize_zone_strip(
-                        strip_path,
-                        expected_rows=len(sliced_rows),
-                        expected_digits=expected_digits,
-                    )
+                    try:
+                        strip_rows_hybrid = engine.ollama.recognize_zone_strip(
+                            strip_path,
+                            expected_rows=len(sliced_rows),
+                            expected_digits=expected_digits,
+                        )
+                    except Exception as exc:
+                        ollama_fallback_error = str(exc)
+                        strip_rows_hybrid = []
 
                 # Only replace uncertain rows with VLM strip output; keep confident RapidOCR rows
                 for r_idx, row in enumerate(sliced_rows):
@@ -409,6 +415,7 @@ def _execute_sheet_ocr(
                     num_res, price_res = engine.recognize_zone_pair(
                         row["number_crop_path"],
                         row["price_crop_path"],
+                        expected_digits=expected_digits,
                     )
                     entry_dict, raw_row = _build_entry_and_raw(z, row, num_res, price_res, rules_map)
                     new_entries.append(entry_dict)
@@ -417,9 +424,14 @@ def _execute_sheet_ocr(
                     if progress_cb is not None and (done_rows % 5 == 0 or done_rows == total_rows):
                         progress_cb(z_idx, total_zones, z_label, done_rows, total_rows)
 
-            zone_logs.append(
-                {"zone_id": z["id"], "category": z["category"], "rows": zone_raw_rows}
-            )
+            zone_log_entry: dict[str, Any] = {
+                "zone_id": z["id"],
+                "category": z["category"],
+                "rows": zone_raw_rows,
+            }
+            if engine.name == "hybrid" and isinstance(engine, HybridLocalOCREngine) and sliced_rows and ollama_fallback_error:
+                zone_log_entry["ollama_fallback_error"] = ollama_fallback_error
+            zone_logs.append(zone_log_entry)
             if progress_cb is not None:
                 progress_cb(z_idx + 1, total_zones, z_label, done_rows, total_rows)
     except OCREngineUnavailableError as exc:

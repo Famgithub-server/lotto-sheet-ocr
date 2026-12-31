@@ -829,6 +829,20 @@ CONFUSABLE_DIGIT_PAIRS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _is_low_confidence_or_flagged(entry: Mapping[str, Any]) -> bool:
+    """Return True when entry has flags, missing confidence, or confidence below 0.85."""
+    if entry.get("flags"):
+        return True
+    conf_raw = entry.get("ocr_confidence")
+    if conf_raw in (None, ""):
+        return True
+    try:
+        conf_val = Decimal(str(conf_raw))
+    except (InvalidOperation, ValueError, TypeError):
+        return True
+    return conf_val < Decimal("0.85")
+
+
 def analyze_zone_entry_hints(
     entries: Sequence[Mapping[str, Any]],
 ) -> dict[int, list[dict[str, Any]]]:
@@ -836,8 +850,10 @@ def analyze_zone_entry_hints(
 
     Pure helper — never mutates ``entries``. Checks each zone's non-blank, unverified
     entries in row order for:
-    1. ``DUPLICATE_IN_ZONE``: same ``verified_number`` appears more than once in the zone.
-    2. ``PERMUTATION_SUGGESTION``: replacing exactly 1 digit with a confusable partner
+    1. ``DUPLICATE_IN_ZONE``: exact same ``verified_number`` appears on two consecutive
+       non-blank rows (``row[i] == row[i-1]``).
+    2. ``PERMUTATION_SUGGESTION``: for low-confidence (``< 0.85``), missing-confidence,
+       or flagged entries only, replacing exactly 1 digit with a confusable partner
        produces a permutation/reversal of a neighboring entry within ``±2`` rows.
     3. ``UNUSUAL_PRICE``: positive price that is not a multiple of 5 (e.g. ``106``).
     """
@@ -864,15 +880,11 @@ def analyze_zone_entry_hints(
             )
         ]
 
-        # Count occurrences of each valid number across all non-blank rows in the zone
-        num_counts: dict[str, int] = {}
         row_nums: list[str] = []
         for entry in ordered:
             raw_num = entry.get("verified_number")
             num_str = "" if raw_num is None else str(raw_num).strip()
             row_nums.append(num_str)
-            if num_str and num_str.isdigit():
-                num_counts[num_str] = num_counts.get(num_str, 0) + 1
 
         for idx, entry in enumerate(ordered):
             entry_id = entry.get("id")
@@ -885,18 +897,32 @@ def analyze_zone_entry_hints(
             entry_hints: list[dict[str, Any]] = []
             num_str = row_nums[idx]
 
-            # 1. Duplicate in same zone
-            if num_str and num_str.isdigit() and num_counts.get(num_str, 0) > 1:
+            # 1. Consecutive duplicate in same zone (row[i] == row[i-1])
+            is_consec_dup = bool(
+                num_str
+                and num_str.isdigit()
+                and (
+                    (idx > 0 and row_nums[idx - 1] == num_str)
+                    or (idx + 1 < len(ordered) and row_nums[idx + 1] == num_str)
+                )
+            )
+            if is_consec_dup:
                 entry_hints.append(
                     {
                         "type": "DUPLICATE_IN_ZONE",
-                        "message": "เลขซ้ำในโซนนี้ (อาจอ่านเลขกลับผิด)",
+                        "message": "เลขซ้ำติดกันในโซนนี้ (อาจอ่านเลขกลับผิด)",
                         "suggested_number": None,
                     }
                 )
 
             # 2. Permutation / reversal 1-confusable-digit suggestion within ±2 rows
-            if num_str and num_str.isdigit() and len(num_str) in (2, 3):
+            # Only emit for low-confidence (< 0.85), missing-confidence, or flagged entries
+            if (
+                num_str
+                and num_str.isdigit()
+                and len(num_str) in (2, 3)
+                and _is_low_confidence_or_flagged(entry)
+            ):
                 sorted_cur = sorted(num_str)
                 # Order neighbors by closest distance first, earlier row on tie
                 neighbor_indices = [
